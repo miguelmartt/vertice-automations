@@ -59,6 +59,9 @@ qué ajustes nuevos hay y reinicia el servicio si estaba en marcha. Lo que trae 
 [release](https://github.com/miguelmartt/vertice-automations/releases) y en el
 [registro de cambios](CHANGELOG.md).
 
+Si `git pull` se para por *divergent branches*, tu clon es anterior a la 1.0.0 (31 de octubre de 2026),
+cuando se reescribió el historial del repo. Usa `git pull --rebase` esa única vez.
+
 ---
 
 ## Seguridad

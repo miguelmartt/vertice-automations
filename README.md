@@ -56,6 +56,9 @@ there are and restarts the service if it was running. What each version brings i
 [release](https://github.com/miguelmartt/vertice-automations/releases) and in the
 [changelog](CHANGELOG.md).
 
+If `git pull` stops because of *divergent branches*, your clone is older than 1.0.0 (31 October 2026),
+when the history of the repo was rewritten. Run `git pull --rebase` that one time.
+
 ---
 
 ## Security
