@@ -19,7 +19,8 @@ PATIENCE = 120  # before saying that it took an email, a server may look for vir
 WORD = r"[^\s<>()\[\]\\\"@,;:]+"
 BARE = rf"{WORD}@{WORD}"
 ADDRESS = re.compile(rf'''[\s,;]*(?:({BARE})(?:\s*\(([^()]*)\))?            # ana@example.com, or ana@example.com (Ana)
-                         |("[^"]*"|{BARE}|[^<>@]*?)\s*<\s*({BARE})\s*>)  # Ana <ana@example.com>
+                         |("[^"]*"|{BARE}|[^<>@]*?)\s*<\s*({BARE})\s*>   # Ana <ana@example.com>
+                         |([\w.-]+))                                     # root
                          \s*(?=[,;]|$)''', re.VERBOSE)
 NO_AT = re.compile(r"(?:^|,)\s*([\w-]+(?:\.[\w-]+)+)\s*,")  # luis.example.com, which is no name for Ana
 
@@ -68,9 +69,11 @@ def security(settings):
     return name, settings.get_int("SMTP_PORT", PORTS[name], 1, 65535)
 
 
-def addresses(text):
+def addresses(text, local=False, single=False):
     """[Address] of a text with one or more, separated by commas: ana@example.com, or Ana <ana@example.com>. The
-    name may have commas too, as in Your Company, S.L. <you@example.com>. ValueError if something else is there."""
+    name may have commas too, as in Your Company, S.L. <you@example.com>. ValueError if something else is there.
+    local: a name on its own, like root, is a mailbox of the server of the emails. single: whatever is before the
+    address is its name, even if it looks like another one without its @."""
     text = text.strip()
     if len(text) > 1 and text[0] == text[-1] and text[0] in "\"'" and text[0] not in text[1:-1]:
         text = text[1:-1]  # all of it between quotes
@@ -79,32 +82,31 @@ def addresses(text):
         match = ADDRESS.match(text, at)
         if not match:
             raise ValueError(f"{text[at:].strip(' ,;')!r} is not an email address")
-        bare, comment, name, inside = match.groups()
+        bare, comment, name, inside, mailbox = match.groups()
         name = (name or comment or "").strip()
         if len(name) > 1 and name[0] == name[-1] == '"':
             name = name[1:-1]
-        elif NO_AT.search(name):
+        elif NO_AT.search(name) and not single:
             raise ValueError(f"{NO_AT.search(name)[1]!r} is not an email address")
-        user, domain = (bare or inside).split("@")
+        if mailbox and not local:
+            raise ValueError(f"{mailbox!r} is not an email address")
+        user, _, domain = (bare or inside or mailbox).partition("@")
         found.append(Address(name, user, domain if domain.isascii() else domain.encode("idna").decode()))
         at = match.end()
     return found
 
 
-def recipients(settings, key):
+def recipients(settings, key, single=False):
     """The addresses of a setting."""
-    value = settings.get_str(key)
-    if security(settings)[0] == "none" and re.fullmatch(r"[\w.-]+", value):
-        return [Address("", value)]  # root, for one: a mailbox of the server of the emails
     try:
-        return addresses(value)
+        return addresses(settings.get_str(key), local=security(settings)[0] == "none", single=single)
     except ValueError as e:
         raise ConfigError(f"{key}: {e}") from None
 
 
 def sender(settings):
     settings.need("SMTP_FROM")
-    found = recipients(settings, "SMTP_FROM")
+    found = recipients(settings, "SMTP_FROM", single=True)
     if len(found) != 1:
         raise ConfigError("SMTP_FROM must have a single address, like Your Company <billing@example.com>")
     return found[0]

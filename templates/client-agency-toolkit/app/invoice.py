@@ -89,8 +89,12 @@ def again(number, settings, to=None):
             raise InvoiceError(f"there is no copy of the invoice {number}: --list shows the ones there are")
         sent = {**record, "to": to or record["to"]}
         billing.send(settings, sent, issued.pdf(number), billing.language(settings, record["data"]))
-        if not to:  # whether the client has it does not change because somebody else gets it
+        if not to:
             issued.keep(sent)
+        elif record.get("refused"):  # what may change for the client is only who did not get it the other time
+            got_it = {address.addr_spec for address in billing.recipients(to)} - set(sent["refused"])
+            left = {who: why for who, why in record["refused"].items() if who not in got_it}
+            issued.keep({**record, "refused": left})
     log.info("Invoice %s sent again to %s", number, billing.reached(sent))
 
 
