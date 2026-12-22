@@ -44,7 +44,7 @@ No paid SaaS: PDFs are rendered on your own server and the stats come from your 
   previous Monday to Sunday. If it can't be sent (Plausible down, the server off...) it is tried again over
   the next hours, and it still covers the same days. Nobody gets the same report twice: if the mail
   server refuses one of the addresses, only that one is tried again. And if the connection is lost halfway,
-  so that nobody knows whether it went out, you get the command to send it again.
+  so that nobody knows whether it went out, you get the command that sends that report again.
 - **Invoices**: totals are computed with exact decimals (each line rounded to cents, VAT and
   withholding on the subtotal, half up). A copy of each invoice stays on the server, and the **same
   number is never sent twice** unless you ask for it.
@@ -198,6 +198,9 @@ to put a report on hold, rename it so that it does not end in `.env`.
 `REPORT_UPTIME=Client A` adds the availability of that site (its label in `UPTIME_SITES`) and its outages
 to the report.
 
+By hand, `report.py --client acme` sends it right now. `--until 2027-01-03` makes it the report whose last
+day was that one, and `--to ADDRESS` sends it only to that address.
+
 ## Invoices
 
 Copy the example, fill it in, try it, send it:
@@ -243,8 +246,9 @@ sudo python3 /opt/agency-toolkit/app/invoice.py --again 2027-001
 ```
 
 `--again` sends the same PDF once more (`--to ADDRESS`, to somebody else). If the mail server refuses an
-invoice, its number stays free. If the connection is lost halfway, nobody knows whether it went out: it
-is kept as "may not have arrived", and it is not sent again until you say so.
+invoice, its number stays free; if it refuses only some of its addresses, you are told which ones. If the
+connection is lost halfway, nobody knows whether it went out: it is kept as "may not have arrived", and it
+is not sent again until you say so.
 
 ### Recurring invoices
 
@@ -265,12 +269,12 @@ sudo python3 /opt/agency-toolkit/app/invoice.py /etc/agency-toolkit/recurring/cl
 `invoice_number` must have `{n}`, and there is no `date`: each invoice has the date of the day it goes out,
 and `{month}` is the month it was due. The service looks at the folder every day at `INVOICE_TIME`, so
 nothing needs a restart, and tells you on Telegram about each invoice it sends. To stop one, delete its
-file or give it an `end`.
+file or give it an `end`; to put it on hold, rename it so that it does not end in `.json`.
 
 - **Nothing goes out for the past**: a file counts from the day you write it, so with an old `start` it
-  begins with its next date. If dates went by before the service first saw the file (it was not running, or
-  the file comes from another server), it does not send those: it asks you. It also asks if the client
-  already has an invoice for that day from a file that is gone: you may have renamed it.
+  begins with its next date. If dates went by before the service saw the file (it was not running, or the
+  file was on hold or comes from another server), it does not send those: it asks you. It also asks if the
+  client already has an invoice for that day from a file that is gone: you may have renamed it.
 - If one can't be sent on its day (Gotenberg is down, the server is off...) it is tried again for a week,
   and you are told. After that it does not go out on its own: you get the command to send it.
 - If you also make invoices with another program, give these their own series (`R{year}-{n:03}`):

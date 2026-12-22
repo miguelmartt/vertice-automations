@@ -279,7 +279,12 @@ class ScheduledTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.path, self.told = os.path.join(tmp.name, "state.json"), []
+        self.path, self.told, self.telegram_works = os.path.join(tmp.name, "state.json"), [], True
+
+    def tell(self, *what):
+        if not self.telegram_works:
+            raise OSError("Telegram is unreachable")
+        self.told.append(what)
 
     def send(self, when=MONDAY, answer=None, settings=SETTINGS, name="acme"):
         """The addresses it goes to, None if it is not sent."""
@@ -287,7 +292,7 @@ class ScheduledTest(unittest.TestCase):
                          {"return_value": answer or {}})
         with mock.patch("urllib.request.urlopen", plausible_api()), mock.patch.object(report.mailer, "send", send):
             try:
-                report.send_scheduled(settings, name, when, State(self.path), self.told.append)
+                report.send_scheduled(settings, name, when, State(self.path), self.tell)
             finally:
                 self.reference = send.call_args and send.call_args[1]["reference"]
         return send.call_args and [address.addr_spec for address in send.call_args[0][1]]
@@ -316,9 +321,26 @@ class ScheduledTest(unittest.TestCase):
     def test_if_nobody_knows_whether_it_arrived_it_is_not_sent_again(self):
         with self.assertLogs("report", "WARNING"):
             self.send(answer={"side_effect": MailError("the server stopped answering", maybe=True)})
-        self.assertEqual(self.told, ["a@example.com, b@example.com"])
+        self.assertEqual(self.told, [("a@example.com, b@example.com", "2026-11-01")])
         self.assertIsNone(self.send())
         self.assertEqual(self.send(MONDAY + timedelta(days=7)), ["a@example.com", "b@example.com"])
+        self.assertEqual(len(self.told), 1)
+
+    def test_a_doubt_is_told_as_soon_as_it_can_be(self):
+        self.telegram_works = False
+        lost = {"side_effect": MailError("the server stopped answering", maybe=True)}
+        with self.assertRaises(OSError), self.assertLogs("report", "WARNING"):
+            self.send(answer=lost)
+        with self.assertRaises(OSError):
+            self.assertIsNone(self.send())
+        # It is still out of reach the week after, and that does not stop the report.
+        with self.assertRaises(OSError), self.assertLogs("report", "WARNING"):
+            self.send(MONDAY + timedelta(days=7), answer=lost)
+        self.telegram_works = True
+        self.assertIsNone(self.send(MONDAY + timedelta(days=7)))
+        self.assertIsNone(self.send(MONDAY + timedelta(days=7)))
+        self.assertEqual(self.told, [("a@example.com, b@example.com", "2026-11-01"),
+                                     ("a@example.com, b@example.com", "2026-11-08")])
 
     def test_a_new_address_gets_it_too(self):
         self.send()
@@ -330,8 +352,8 @@ class ScheduledTest(unittest.TestCase):
         with mock.patch("state.os.replace", side_effect=OSError("No space left")), self.assertLogs("report", "ERROR"), \
                 mock.patch("urllib.request.urlopen", plausible_api()), mock.patch.object(report.mailer, "send") as send:
             send.return_value = {}
-            report.send_scheduled(self.SETTINGS, "", MONDAY, state, self.told.append)
-            report.send_scheduled(self.SETTINGS, "", MONDAY, state, self.told.append)
+            report.send_scheduled(self.SETTINGS, "", MONDAY, state, self.tell)
+            report.send_scheduled(self.SETTINGS, "", MONDAY, state, self.tell)
         self.assertEqual(send.call_count, 1)
 
 
@@ -384,6 +406,21 @@ class ClientsTest(unittest.TestCase):
                 with self.assertLogs("report", "ERROR") as logs:
                     self.assertEqual(report.main(["--config", main, *args]), 1)
                 self.assertIn(reason, logs.output[0])
+
+    def test_the_command_for_one_from_before(self):
+        self.write("agency-toolkit.env", REPORT_TO="a@example.com, b@example.com", PLAUSIBLE_SITE_ID="first.example",
+                   PLAUSIBLE_API_KEY="TEST_KEY", SMTP_HOST="127.0.0.1", SMTP_FROM="me@example.com")
+        main, api = os.path.join(self.folder, "agency-toolkit.env"), plausible_api()
+        with mock.patch("urllib.request.urlopen", api), mock.patch("logging.basicConfig"), \
+                mock.patch.object(report.mailer, "send", return_value={}) as send, \
+                mock.patch.dict(os.environ, STATE_DIRECTORY=self.folder):
+            self.assertEqual(report.main(["--config", main, "--until", "2026-11-01", "--to", "b@example.com"]), 0)
+            with self.assertLogs("report", "ERROR") as logs:
+                self.assertEqual(report.main(["--config", main, "--to", "b"]), 1)
+        self.assertIn("'b' is not an email address", logs.output[0])
+        self.assertEqual(report.mailer.listed(send.call_args[0][1]), "b@example.com")
+        self.assertIn("Period: 2026-10-26 – 2026-11-01", send.call_args[0][3])
+        self.assertEqual(query(api.requests[0])["date"], "2026-10-26,2026-11-01")
 
 
 class SettingsTest(unittest.TestCase):

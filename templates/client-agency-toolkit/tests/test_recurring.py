@@ -174,6 +174,37 @@ class RecurringTest(unittest.TestCase):
         self.run_job(date(2026, 12, 31), date(2027, 1, 1))
         self.assertEqual([about for _, _, about in self.sent()], ["hosting 2027-01-01", "support 2027-01-01"])
 
+    def test_a_client_that_comes_back(self):
+        """The file was deleted, and there is one with the same name again. Its old invoices are not where to go on."""
+        path = self.write()
+        self.run_job(date(2026, 12, 31), date(2027, 1, 1))
+        os.remove(path)
+        self.run_job(date(2027, 1, 20), date(2027, 5, 1))
+        self.told.clear()
+        self.write(written=date(2027, 5, 3))
+        self.run_job(date(2027, 5, 4), date(2027, 5, 5))
+        self.assertEqual(len(self.sent()), 1)
+        (text,) = self.told
+        self.assertIn("the invoices of 2027-02-01, 2027-03-01, 2027-04-01, 2027-05-01 went out", text)
+        self.run_job(date(2027, 6, 1))
+        self.assertEqual(self.sent()[1], ("2027-002", "2027-06-01", "client-a 2027-06-01"))
+
+    def test_from_another_server_the_day_it_went_out(self):
+        """Copied after the job of that day, and the date of the file is the one of the copy."""
+        self.write(start="2026-01-28", written=date(2026, 12, 28))
+        self.run_job(date(2026, 12, 29), date(2026, 12, 30))
+        self.assertEqual(self.sent(), [])
+        (text,) = self.told
+        self.assertIn(", 2026-12-28 went out", text)
+
+    def test_wrong_the_day_it_is_due(self):
+        self.write(start="2026-12-27", written=date(2026, 12, 27), every="fortnight")
+        with self.assertRaises(InvoiceError), self.assertLogs("recurring", "ERROR"):
+            self.run_job()
+        self.write(start="2026-12-27", written=date(2026, 12, 28))
+        self.run_job(date(2026, 12, 29))
+        self.assertEqual(self.sent(), [("2026-001", "2026-12-29", "client-a 2026-12-27")])
+
     def test_dates_from_before_it_was_seen(self):
         """The file was there, but the service was not running."""
         path = self.write(start="2026-10-05", written=date(2026, 10, 1))
@@ -184,8 +215,8 @@ class RecurringTest(unittest.TestCase):
         self.run_job(date(2026, 12, 30), date(2026, 12, 31))
         self.assertEqual(self.sent(), [])
         self.assertEqual(self.told, ["❓ client-a: I can't tell whether the invoices of 2026-10-05, 2026-11-05, 2026-12-05 "
-                                     "went out, because they are from before I first saw this file. If one did not, "
-                                     "send it with its date:\n"
+                                     "went out, because I did not have this file then. If one did not, send it with "
+                                     "its date:\n"
                                      + files.command("invoice.py", path, "--due", "2026-12-05")])
         self.run_job(date(2027, 1, 5))
         self.assertEqual(self.sent(), [("2027-001", "2027-01-05", "client-a 2027-01-05")])
@@ -196,6 +227,16 @@ class RecurringTest(unittest.TestCase):
         (text,) = self.told
         self.assertIn("the invoices of … 2026-01-15, 2026-02-15, ", text)
         self.assertIn(", 2026-12-15 went out", text)
+
+    def test_the_question_is_asked_once(self):
+        self.write(start="2026-11-28", written=self.today)
+        self.pdfs.side_effect = GotenbergError("Could not reach Gotenberg")
+        for _ in range(3):
+            with self.assertRaises(InvoiceError), self.assertLogs("recurring", "ERROR"):
+                self.run_job()
+        self.pdfs.side_effect = None
+        self.run_job()
+        self.assertEqual([text[0] for text in self.told], ["❓", "🧾"])
 
     def test_corrected_before_it_was_seen(self):
         """Written on its day, after the job, and touched the morning after: the date of the file says nothing."""
@@ -341,6 +382,24 @@ class RecurringTest(unittest.TestCase):
         (text,) = self.told
         self.assertIn("❓ Invoice 2027-001 may not have reached Client Name (client@example.com)", text)
         self.assertTrue(text.endswith("--again 2027-001"))
+
+    def test_one_of_the_addresses_is_refused(self):
+        self.write(client_email="Ana <ana@example.com>, luis@example.com")
+        self.run_job()
+        self.server(**{"rcpt TO:<luis": "550 No such user"})
+        self.telegram_works = False
+        with self.assertRaises(InvoiceError), self.assertLogs("recurring", "WARNING"), \
+                self.assertLogs("invoice", "WARNING"):
+            self.run_job(date(2027, 1, 1))
+        self.telegram_works = True
+        with self.assertLogs("invoice", "WARNING"):
+            self.run_job(date(2027, 1, 1), date(2027, 1, 2), date(2027, 2, 1))
+        self.assertEqual(self.told[:2], [
+            "⚠️ Invoice 2027-001 for Client Name did not go out to luis@example.com (550 No such user). To send it there, "
+            "or to another address:\n" + files.command("invoice.py", "--again", "2027-001", "--to", "luis@example.com"),
+            "🧾 Invoice 2027-002 sent to Client Name (ana@example.com): €108.90"])
+        self.assertEqual(len(self.told), 3)
+        self.assertEqual([to for _, to, _ in self.smtp.received], [["ana@example.com"]] * 2)
 
     def test_a_message_that_fails_does_not_send_it_twice(self):
         self.write()

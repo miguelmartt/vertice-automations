@@ -37,7 +37,10 @@ def load(path):
 
 
 def text(data, key, required=False):
-    value = " ".join(str(data.get(key) or "").split())
+    value = data.get(key) or ""
+    if isinstance(value, (list, dict)):
+        raise InvoiceError(f"{key} must be a text")
+    value = " ".join(str(value).split())
     if required and not value:
         raise InvoiceError(f"{key} is missing from the invoice data")
     return value
@@ -249,8 +252,8 @@ def language(settings, data):
 class Already(InvoiceError):
     """There is a copy of this invoice, so it is not sent."""
 
-    def __init__(self, record):
-        super().__init__(already(record))
+    def __init__(self, record, hint=""):
+        super().__init__(already(record) + hint)
         self.record = record
 
 
@@ -266,12 +269,14 @@ def issue(data, settings, issued, issued_on=None, about=None, recurring=None):
         kept = issued.find(recurring) if recurring else None  # by hand and by the service, at the same time
         if kept:
             raise Already(kept)
-        data = prepare(data, texts, issued, issued_on, about)
+        own, data = data, prepare(data, texts, issued, issued_on, about)
         number, to = data["invoice_number"], text(data, "client_email", required=True)
         recipients(to)
-        kept = issued.get(number) or (None if recurring else _in_doubt(data, issued))
+        kept = issued.get(number)
         if kept:
             raise Already(kept)
+        if NEXT.search(text(own, "invoice_number")) and not recurring:
+            _not_in_doubt(data, issued, dated=text(own, "date"))
         _, pdf = make_pdf(settings, data, texts)
         record = {"number": number, "date": data["date"], "client": text(data, "client_name"), "to": to,
                   "total": total(data, texts), "status": SENDING, "sent": None, "recurring": recurring, "data": data}
@@ -284,18 +289,19 @@ def issue(data, settings, issued, issued_on=None, about=None, recurring=None):
             elif issued.get(number):
                 raise mailer.MailError(f"{e}: {already(record)}", True) from None
             raise
-        record.update(status=SENT, sent=datetime.now().astimezone().isoformat(timespec="seconds"))
         issued.keep(record)
         return record
 
 
-def _in_doubt(data, issued):
-    """The copy of this same invoice, if it may have gone out or not. With {n} the second try would have a number of
-    its own, and the client two invoices."""
+def _not_in_doubt(data, issued, dated):
+    """Raises Already if this same invoice may have gone out before: with {n} the second try has a number of its own,
+    and the client would get two. Without a date in the JSON the days may differ."""
     def what(data):
-        return json.dumps({**data, "invoice_number": None, "date": None}, sort_keys=True, default=str)
-    return next((record for record in issued.all() if record["status"] == SENDING and not record.get("recurring")
-                 and what(record["data"]) == what(data)), None)
+        return json.dumps({**data, "invoice_number": None, "date": data.get("date") if dated else None}, sort_keys=True,
+                          default=str)
+    for record in issued.all():
+        if record["status"] == SENDING and not record.get("recurring") and what(record["data"]) == what(data):
+            raise Already(record, "" if dated else ". If this is another one, give it a date in the JSON")
 
 
 def already(record):
@@ -307,7 +313,14 @@ def already(record):
     return f"the invoice {record['number']} {what}. To send it again: --again {record['number']}"
 
 
+def reached(record):
+    """The addresses of the client that the mail server took."""
+    refused = record.get("refused") or {}
+    return mailer.listed(address for address in recipients(record["to"]) if address.addr_spec not in refused)
+
+
 def send(settings, record, pdf, texts):
+    """Once the server takes it, the record says so, and who it did not take it for: {address: why}."""
     number = record["number"]
     refused = mailer.send(
         settings,
@@ -319,5 +332,6 @@ def send(settings, record, pdf, texts):
         # While nobody knows whether they have it, they must not see it twice. If they lost it, they have to.
         reference=f"invoice {number}" if record["status"] == SENDING else None,
     )
-    for address, why in refused.items():
-        log.warning("The invoice %s did not go out to %s: %s", number, address, why)
+    record.update(status=SENT, sent=datetime.now().astimezone().isoformat(timespec="seconds"), refused=refused)
+    if refused:
+        log.warning("The invoice %s did not go out to %s", number, mailer.reasons(refused))

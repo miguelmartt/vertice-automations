@@ -45,7 +45,8 @@ Sin SaaS de pago: los PDF se generan en tu servidor y los datos salen de tu anal
   del lunes al domingo anteriores. Si no se puede enviar (Plausible caído, el servidor apagado...) se
   vuelve a intentar durante las horas siguientes, y sigue cubriendo los mismos días. Nadie recibe dos
   veces el mismo informe: si el servidor de correo rechaza una de las direcciones, solo se reintenta esa. Y
-  si se corta la conexión a medias, y nadie sabe si ha salido, te llega el comando para enviarlo otra vez.
+  si se corta la conexión a medias, y nadie sabe si ha salido, te llega el comando que envía ese informe
+  otra vez.
 - **Facturas**: los totales se calculan con decimales exactos (cada línea redondeada a céntimos, y el
   IVA y la retención sobre la base, redondeando la mitad hacia arriba). En el servidor queda una copia de
   cada factura, y **el mismo número no se envía dos veces** si no lo pides tú.
@@ -200,6 +201,9 @@ informe en pausa, cámbiale el nombre para que no acabe en `.env`.
 `REPORT_UPTIME=Cliente A` añade al informe la disponibilidad de esa web (su nombre en `UPTIME_SITES`) y
 sus caídas.
 
+A mano, `report.py --client acme` lo envía en ese momento. Con `--until 2027-01-03` es el informe que
+acababa ese día, y con `--to DIRECCIÓN` solo lo recibe esa dirección.
+
 ## Facturas
 
 Copia el ejemplo, rellénalo, pruébalo y envíalo:
@@ -245,8 +249,9 @@ sudo python3 /opt/agency-toolkit/app/invoice.py --again 2027-001
 ```
 
 `--again` envía otra vez el mismo PDF (con `--to DIRECCIÓN`, a otra persona). Si el servidor de correo
-rechaza una factura, su número queda libre. Si se corta la conexión a medias, nadie sabe si ha salido: se
-guarda como «puede que no haya llegado», y no se vuelve a enviar hasta que tú lo digas.
+rechaza una factura, su número queda libre; si solo rechaza alguna de sus direcciones, te dice cuál. Si se
+corta la conexión a medias, nadie sabe si ha salido: se guarda como «puede que no haya llegado», y no se
+vuelve a enviar hasta que tú lo digas.
 
 ### Facturas recurrentes
 
@@ -267,13 +272,13 @@ sudo python3 /opt/agency-toolkit/app/invoice.py /etc/agency-toolkit/recurring/cl
 `invoice_number` tiene que llevar `{n}`, y no hay `date`: cada factura lleva la fecha del día en que sale, y
 `{month}` es el mes al que tocaba. El servicio mira la carpeta todos los días a las `INVOICE_TIME`, así que
 nada necesita un reinicio, y te avisa por Telegram de cada factura que envía. Para parar una, borra su
-fichero o ponle un `end`.
+fichero o ponle un `end`; para dejarla en pausa, cámbiale el nombre para que no acabe en `.json`.
 
 - **No sale nada del pasado**: un fichero cuenta desde el día en que lo escribes, así que con un `start`
-  antiguo empieza por su próxima fecha. Si pasaron fechas antes de que el servicio viera el fichero por
-  primera vez (no estaba en marcha, o viene de otro servidor), esas no las manda: te pregunta. También
-  pregunta si el cliente ya tiene una factura de ese día de un fichero que ya no está: quizá le has
-  cambiado el nombre.
+  antiguo empieza por su próxima fecha. Si pasaron fechas antes de que el servicio viera el fichero (no
+  estaba en marcha, o el fichero estaba en pausa o viene de otro servidor), esas no las manda: te
+  pregunta. También pregunta si el cliente ya tiene una factura de ese día de un fichero que ya no está:
+  quizá le has cambiado el nombre.
 - Si una no se puede enviar en su día (Gotenberg caído, el servidor apagado...) se vuelve a intentar
   durante una semana, y te avisa. Después ya no sale sola: te llega el comando para enviarla.
 - Si también haces facturas con otro programa, dales a estas su propia serie (`R{year}-{n:03}`): el

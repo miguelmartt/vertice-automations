@@ -16,8 +16,12 @@ log = logging.getLogger("mailer")
 PORTS = {"starttls": 587, "ssl": 465, "none": 25}
 TIMEOUT = 30
 PATIENCE = 120  # before saying that it took an email, a server may look for viruses in it and deliver it
-BARE = r"[^\s<>\"@,;]+@[^\s<>\"@,;]+"
-ADDRESS = re.compile(rf'[\s,;]*(?:({BARE})|("[^"]*"|{BARE}|[^<>@]*?)\s*<\s*({BARE})\s*>)\s*(?=[,;]|$)')
+WORD = r"[^\s<>()\[\]\\\"@,;:]+"
+BARE = rf"{WORD}@{WORD}"
+ADDRESS = re.compile(rf'''[\s,;]*(?:({BARE})(?:\s*\(([^()]*)\))?            # ana@example.com, or ana@example.com (Ana)
+                         |("[^"]*"|{BARE}|[^<>@]*?)\s*<\s*({BARE})\s*>)  # Ana <ana@example.com>
+                         \s*(?=[,;]|$)''', re.VERBOSE)
+NO_AT = re.compile(r"(?:^|,)\s*([\w-]+(?:\.[\w-]+)+)\s*,")  # luis.example.com, which is no name for Ana
 
 
 class MailError(Exception):
@@ -67,15 +71,20 @@ def security(settings):
 def addresses(text):
     """[Address] of a text with one or more, separated by commas: ana@example.com, or Ana <ana@example.com>. The
     name may have commas too, as in Your Company, S.L. <you@example.com>. ValueError if something else is there."""
+    text = text.strip()
+    if len(text) > 1 and text[0] == text[-1] and text[0] in "\"'" and text[0] not in text[1:-1]:
+        text = text[1:-1]  # all of it between quotes
     found, at = [], 0
     while text[at:].strip(" ,;"):
         match = ADDRESS.match(text, at)
         if not match:
             raise ValueError(f"{text[at:].strip(' ,;')!r} is not an email address")
-        bare, name, inside = match.groups()
-        name = (name or "").strip()
+        bare, comment, name, inside = match.groups()
+        name = (name or comment or "").strip()
         if len(name) > 1 and name[0] == name[-1] == '"':
             name = name[1:-1]
+        elif NO_AT.search(name):
+            raise ValueError(f"{NO_AT.search(name)[1]!r} is not an email address")
         user, domain = (bare or inside).split("@")
         found.append(Address(name, user, domain if domain.isascii() else domain.encode("idna").decode()))
         at = match.end()
@@ -84,8 +93,11 @@ def addresses(text):
 
 def recipients(settings, key):
     """The addresses of a setting."""
+    value = settings.get_str(key)
+    if security(settings)[0] == "none" and re.fullmatch(r"[\w.-]+", value):
+        return [Address("", value)]  # root, for one: a mailbox of the server of the emails
     try:
-        return addresses(settings.get_str(key))
+        return addresses(value)
     except ValueError as e:
         raise ConfigError(f"{key}: {e}") from None
 
@@ -109,8 +121,9 @@ def build(sender, to, subject, text, html=None, attachments=(), reference=None):
     msg["To"] = to
     msg["Subject"] = " ".join(subject.split())
     msg["Date"] = formatdate(localtime=True)
+    domain = sender.domain or "localhost"
     digest = hashlib.sha256((reference or "").encode()).hexdigest()[:40]  # it can have anything in it
-    msg["Message-ID"] = f"<{digest}@{sender.domain}>" if reference else make_msgid(domain=sender.domain)
+    msg["Message-ID"] = f"<{digest}@{domain}>" if reference else make_msgid(domain=domain)
     msg.set_content(text)
     if html:
         msg.add_alternative(html, subtype="html")
@@ -155,6 +168,8 @@ def send(settings, to, subject, text, html=None, attachments=(), copy_to=(), ref
     smtp = connect(settings)
     try:
         refused = _deliver(smtp, origin, to, msg)
+        if all(address.addr_spec in refused for address in to):
+            raise MailError("; ".join(f"{address}: {why}" for address, why in refused.items()))
         log.info("Email %r sent to %s", subject, listed(address for address in to if address.addr_spec not in refused))
         if copy_to:
             try:
@@ -171,10 +186,14 @@ def send(settings, to, subject, text, html=None, attachments=(), copy_to=(), ref
 
 
 def _deliver(smtp, sender, to, msg):
+    """Returns the addresses that the server refused, which may be all of them."""
+    names = [address.addr_spec for address in to]
     try:
-        refused = smtp.send_message(msg, sender.addr_spec, [address.addr_spec for address in to])
+        refused = smtp.send_message(msg, sender.addr_spec, names)
     except smtplib.SMTPRecipientsRefused as e:
-        raise MailError("; ".join(f"{address}: {_answer(*why)}" for address, why in e.recipients.items())) from None
+        # Nobody gets it. With a 421 the server hangs up at one of them, and it is not asked about the rest.
+        last = list(e.recipients.values())[-1]
+        refused = {name: e.recipients.get(name, last) for name in names}
     except OSError as e:
         raise MailError(_why(e)) from None
     return {address: _answer(*why) for address, why in refused.items()}
@@ -183,6 +202,11 @@ def _deliver(smtp, sender, to, msg):
 def listed(addresses):
     """Without their names: ana@example.com, luis@example.com"""
     return ", ".join(address.addr_spec for address in addresses)
+
+
+def reasons(refused):
+    """What send returns, in one line: ana@example.com (550 No such user); luis@example.com (...)"""
+    return "; ".join(f"{address} ({why})" for address, why in refused.items())
 
 
 def check(settings):

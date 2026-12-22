@@ -122,7 +122,8 @@ def _page(response, timeout):
             body = zlib.decompressobj(31).decompress(body, MAX_PAGE)
         except zlib.error as e:
             raise ValueError(f"damaged gzip: {e}") from None
-    declared = re.search(rb"<meta[^>]+charset\s*=[\s\"']*([\w-]+)", body[:4096], re.IGNORECASE)
+    declared = re.search(rb"<meta[^>]+charset\s*=[\s\"']*(?!utf-16)([\w-]+)", body[:4096], re.IGNORECASE)
+    # In UTF-16 that could not be read as it is: a page that says so is in UTF-8, as for the browsers.
     charset = response.headers.get_content_charset() or (declared[1].decode() if declared else "utf-8")
     try:
         return body.decode(charset, errors="replace")
