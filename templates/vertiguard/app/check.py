@@ -43,7 +43,8 @@ class Check:
 
     @staticmethod
     def line(mark, name, text):
-        text = " ".join(str(text).split())[:500]
+        # Some of it comes from outside, like the sender of an email: nothing that a terminal would obey.
+        text = "".join(c if c.isprintable() else "?" for c in " ".join(str(text).split())[:500])
         print(f"  {mark:<5}{name}: {text}", flush=True)
 
     def finish(self):

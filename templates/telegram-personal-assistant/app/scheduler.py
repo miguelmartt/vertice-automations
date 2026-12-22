@@ -94,11 +94,8 @@ class Scheduler:
         self.failing = {name: told for name, told in self.failing.items() if name in due}  # not the ones now off
         last = time.time()
         while not stop.is_set():
-            if time.time() < last:
-                # Somebody set the clock back. The daily jobs have their day; the others would wait until it is again
-                # the time it was.
-                due.update((name, when(self._now()).timestamp()) for name, when, _ in self.jobs
-                           if not isinstance(when, daily_at))
+            if time.time() < last:  # somebody set the clock back, and nothing can wait for the time that it was
+                due = {name: min(due[name], self._following(name, when)) for name, when, _ in self.jobs}
             last = time.time()
             for name, when, job in self.jobs:
                 if time.time() >= due[name] and not stop.is_set():
@@ -125,6 +122,16 @@ class Scheduler:
                     log.info("Job %r did not run at its last time: running it now", name)
                     return now.timestamp()
         return when(now).timestamp()
+
+    def _following(self, name, when):
+        """Timestamp of a job's next run once the clock has gone back."""
+        first = when(self._now())
+        if isinstance(when, daily_at):
+            # A day that is done with is not done again. More than one: it was the clock that was days ahead.
+            second, done = when(first), self.daily.get(name, {}).get("done", 0)
+            if first.timestamp() <= done < second.timestamp():
+                return second.timestamp()
+        return first.timestamp()
 
     def _turn(self, name, when, job):
         """Runs a job whose time has come. Returns the timestamp of its next run."""

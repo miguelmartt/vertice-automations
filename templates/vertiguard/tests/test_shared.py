@@ -325,6 +325,53 @@ class SchedulerTest(unittest.TestCase):
                                                         "10:30", "10:40", "10:50")])
         self.assertEqual(daily, ["Tue 10:05"])
 
+    def test_a_clock_that_was_days_ahead(self):
+        class Ahead(Clock):
+            """That many days ahead of start until, a while later, it is put right."""
+
+            def __init__(self, start, ahead, after, **length):
+                super().__init__(start, **length)
+                self.right = self.now + after.total_seconds()
+                self.ahead = ahead.total_seconds()
+
+            def time(self):
+                return self.now + (self.ahead if self.now < self.right else 0)
+
+        sunday, minute, daily, monday = (datetime(2026, 10, 25, 7, 0, tzinfo=TZ), timedelta(minutes=1),
+                                         scheduler.daily_at(9), scheduler.daily_at(9, weekday=0))
+        for when, ahead, after, expected in (
+                (daily, timedelta(days=20), minute, ["Sun 09:00", "Mon 09:00", "Tue 09:00"]),
+                (daily, timedelta(days=20), timedelta(hours=3), ["Sat 09:00", "Mon 09:00", "Tue 09:00"]),
+                (daily, timedelta(hours=2, minutes=30), minute, ["Sun 09:30", "Mon 09:00", "Tue 09:00"]),  # not twice
+                (monday, timedelta(days=20), minute, ["Mon 09:00"]),
+                (monday, timedelta(days=5), minute, ["Mon 09:00"]),
+                (monday, timedelta(days=1, hours=1), timedelta(hours=2), ["Mon 09:00"])):  # on Sunday, for the clock
+            with self.subTest(when=when.weekday, ahead=ahead, after=after):
+                path, runs = os.path.join(tempfile.mkdtemp(), "state.json"), []
+                self.play(self.restart(path, [], when=when), sunday - timedelta(days=1, hours=1), minutes=5)
+                clock = Ahead(sunday, ahead, after, days=2, hours=3)
+                with mock.patch("scheduler.time.time", clock.time):
+                    self.restart(path, runs, when=when).loop(clock)
+                self.assertEqual(runs, expected)
+
+    def test_a_clock_that_is_set_back_a_little_before_a_retry(self):
+        runs, start = [], datetime(2026, 10, 27, 9, 0, tzinfo=TZ) - timedelta(seconds=10)
+        s = scheduler.Scheduler(TZ)
+        s.add("report", scheduler.daily_at(9), self.job(runs, fail=lambda: len(runs) < 2))
+
+        class Back(Clock):
+            fixed = False
+
+            def wait(self, seconds):
+                super().wait(seconds)
+                if not self.fixed and self.now > start.timestamp() + 240:
+                    self.fixed, self.now = True, self.now - 15
+
+        clock = Back(start, hours=2)
+        with mock.patch("scheduler.time.time", clock.time), self.assertLogs("scheduler", level="ERROR"):
+            s.loop(clock)
+        self.assertEqual(runs, ["Tue 09:00", "Tue 09:05"])
+
     def test_a_message_that_could_not_be_sent_is_tried_again(self):
         events, reachable = [], []
 
@@ -746,6 +793,10 @@ class CheckTest(unittest.TestCase):
         self.assertIn("FAIL One: division by zero", text)
         self.assertIn("ok   Two: fine", text)
         self.assertIn("1 thing to fix", text)
+
+    def test_nothing_that_a_terminal_would_obey(self):
+        text, _ = self.run_checks(One=lambda: "from \x1b[2J\x07\udce9@example.com,\nEspaña ✔")
+        self.assertIn("ok   One: from ?[2J??@example.com, España ✔\n", text)
 
     def test_telegram_problems_say_what_to_do(self):
         class Bot:
