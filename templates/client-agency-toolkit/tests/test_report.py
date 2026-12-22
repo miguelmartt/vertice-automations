@@ -147,12 +147,18 @@ class PlausibleTest(unittest.TestCase):
             self.build(FakeAPI([(lambda r: True, http.client.IncompleteRead(b""))]))
 
     def test_send(self):
-        with mock.patch("urllib.request.urlopen", plausible_api()), mock.patch.object(report.mailer, "send") as send:
-            report.send(Config(PLAUSIBLE, REPORT_TO="a@example.com, b@example.com"), MONDAY)
-        settings, to, subject, text, page = send.call_args[0]
-        self.assertEqual(to, ["a@example.com", "b@example.com"])
+        settings = Config(PLAUSIBLE, REPORT_TO="Ana López <a@example.com>, b@example.com")
+        with mock.patch("urllib.request.urlopen", plausible_api()), \
+                mock.patch.object(report.mailer, "send", return_value={}) as send:
+            report.send(settings, MONDAY)
+            _, to, subject, text, page = send.call_args[0]
+            send.return_value = {"b@example.com": "550 No such user"}
+            with self.assertRaises(report.ReportError) as raised:
+                report.send(settings, MONDAY)
+        self.assertEqual([str(address) for address in to], ["Ana López <a@example.com>", "b@example.com"])
         self.assertEqual(subject, "Weekly report — example.com")
         self.assertIn("<html", page)
+        self.assertEqual(str(raised.exception), "sent, but not to b@example.com (550 No such user)")
 
 
 class AvailabilityTest(unittest.TestCase):
@@ -273,7 +279,7 @@ class ScheduledTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.path = os.path.join(tmp.name, "state.json")
+        self.path, self.told = os.path.join(tmp.name, "state.json"), []
 
     def send(self, when=MONDAY, answer=None, settings=SETTINGS, name="acme"):
         """The addresses it goes to, None if it is not sent."""
@@ -281,14 +287,14 @@ class ScheduledTest(unittest.TestCase):
                          {"return_value": answer or {}})
         with mock.patch("urllib.request.urlopen", plausible_api()), mock.patch.object(report.mailer, "send", send):
             try:
-                report.send_scheduled(settings, name, when, State(self.path))
+                report.send_scheduled(settings, name, when, State(self.path), self.told.append)
             finally:
                 self.reference = send.call_args and send.call_args[1]["reference"]
-        return send.call_args and send.call_args[0][1]
+        return send.call_args and [address.addr_spec for address in send.call_args[0][1]]
 
     def test_once_a_week(self):
         self.assertEqual(self.send(), ["a@example.com", "b@example.com"])
-        self.assertEqual(self.reference, "report-acme-2026-11-01")
+        self.assertEqual(self.reference, "report acme 2026-11-01")
         self.assertIsNone(self.send())
         self.assertIsNone(self.send(MONDAY + timedelta(hours=3)))  # A retry, or a restart: the same week.
         self.assertEqual(self.send(name="other"), ["a@example.com", "b@example.com"])
@@ -305,6 +311,14 @@ class ScheduledTest(unittest.TestCase):
         with self.assertRaises(MailError):
             self.send(answer={"side_effect": MailError("smtp.example.com:587: refused")})
         self.assertEqual(self.send(), ["a@example.com", "b@example.com"])
+        self.assertEqual(self.told, [])
+
+    def test_if_nobody_knows_whether_it_arrived_it_is_not_sent_again(self):
+        with self.assertLogs("report", "WARNING"):
+            self.send(answer={"side_effect": MailError("the server stopped answering", maybe=True)})
+        self.assertEqual(self.told, ["a@example.com, b@example.com"])
+        self.assertIsNone(self.send())
+        self.assertEqual(self.send(MONDAY + timedelta(days=7)), ["a@example.com", "b@example.com"])
 
     def test_a_new_address_gets_it_too(self):
         self.send()
@@ -316,8 +330,8 @@ class ScheduledTest(unittest.TestCase):
         with mock.patch("state.os.replace", side_effect=OSError("No space left")), self.assertLogs("report", "ERROR"), \
                 mock.patch("urllib.request.urlopen", plausible_api()), mock.patch.object(report.mailer, "send") as send:
             send.return_value = {}
-            report.send_scheduled(self.SETTINGS, "", MONDAY, state)
-            report.send_scheduled(self.SETTINGS, "", MONDAY, state)
+            report.send_scheduled(self.SETTINGS, "", MONDAY, state, self.told.append)
+            report.send_scheduled(self.SETTINGS, "", MONDAY, state, self.told.append)
         self.assertEqual(send.call_count, 1)
 
 

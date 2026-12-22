@@ -73,11 +73,10 @@ class _Redirects(urllib.request.HTTPRedirectHandler):
         return self.http_error_301(req, fp, 301, msg, headers)
 
 
-opener = urllib.request.build_opener(_Redirects)
-
-
 def check(site, timeout):
-    """Asks for the page once, following its redirects."""
+    """Asks for the page once, following its redirects and with the cookies it gets on the way: some pages set one
+    and send the browser to the same address."""
+    opener = urllib.request.build_opener(_Redirects, urllib.request.HTTPCookieProcessor())
     try:
         req = urllib.request.Request(ascii_url(site.url), headers={"User-Agent": USER_AGENT})
         with opener.open(req, timeout=timeout) as r:
@@ -123,8 +122,10 @@ def _page(response, timeout):
             body = zlib.decompressobj(31).decompress(body, MAX_PAGE)
         except zlib.error as e:
             raise ValueError(f"damaged gzip: {e}") from None
+    declared = re.search(rb"<meta[^>]+charset\s*=[\s\"']*([\w-]+)", body[:4096], re.IGNORECASE)
+    charset = response.headers.get_content_charset() or (declared[1].decode() if declared else "utf-8")
     try:
-        return body.decode(response.headers.get_content_charset() or "utf-8", errors="replace")
+        return body.decode(charset, errors="replace")
     except LookupError:  # a charset that does not exist
         return body.decode(errors="replace")
 
@@ -178,23 +179,28 @@ class Monitor:
             if self.wait(seconds):
                 return  # the service is stopping
             results.update(self._check(doubtful))
-        if all(result.status is None for result in results.values()) and not self.online():
-            log.warning("No site answers, and neither does Telegram: this server has no connection")
-            return
+        silent = [site for site, result in results.items() if result.status is None]
+        if silent and not self.online():
+            # The others may be on this very server.
+            log.warning("%s: no answer, and none from Telegram either: it is this server that has no connection",
+                        ", ".join(site.label for site in silent))
+            results = {site: result for site, result in results.items() if site not in silent}
+            if not results:
+                return
 
         now = self.clock()
         for site, result in results.items():
             self._update(known.setdefault(self.keys[site], _entry(None)), site, result, now)
         self._forget(known, now)
         self._save(known)
-        for site in self.sites:
+        for site in results:
             entry = known[self.keys[site]]
             if entry["told"] != entry["status"]:
                 # Written down only once the alert is out: if Telegram fails, the next run tries again.
                 self.alert(self.message(site, entry))
                 entry["told"] = entry["status"]
                 self._save(known)
-        self._certificates(known, now)
+        self._certificates(results, known, now)
 
     def _check(self, sites):
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(MAX_WORKERS, len(sites))) as pool:
@@ -251,10 +257,10 @@ class Monitor:
         return self.texts[key].format(label=site.label, url=site.url, text=site.text, status=entry["code"],
                                       reason=entry["reason"], after=after)
 
-    def _certificates(self, known, now):
+    def _certificates(self, sites, known, now):
         """Twice a day. A certificate about to expire is one that is not being renewed: it is said once with
         certificate_days left (or a third of its life, for the short ones), and again near the end."""
-        for site in self.sites:
+        for site in sites:
             entry = known[self.keys[site]]
             if (not self.certificate_days or entry["status"] == DOWN or not site.url.startswith("https:")
                     or now - entry.get("certificate_seen", 0) < DAY / 2):
@@ -368,7 +374,7 @@ def main(argv=None):
     if not os.access(path, os.R_OK):
         log.error("Can't read %s: run this with sudo, once the service has been running", path)
         return 1
-    files.step_down(files.state_dir())
+    files.step_down(files.state_dir(), settings)
     history = History(State(path), texts, tz)
     today = datetime.now(tz).date()
     start = today - timedelta(days=max(1, min(args.days, KEEP_DAYS)) - 1)

@@ -14,6 +14,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "app"))
 import check  # noqa: E402
 import config  # noqa: E402
 import files  # noqa: E402
+import mailer  # noqa: E402
 import report  # noqa: E402
 import toolkit  # noqa: E402
 import uptime  # noqa: E402
@@ -129,7 +130,8 @@ class BuildTest(Installed):
                        dict(REPORT_DAY="someday"), dict(REPORT_DAYS="0"), dict(ANALYTICS_PROVIDER="matomo"),
                        dict(UPTIME_TIMEOUT_SECONDS="ten"), dict(UPTIME_TIMEOUT_SECONDS="0"), dict(TIMEZONE="Madrid"),
                        dict(TELEGRAM_CHAT_ID="YOUR_CHAT_ID"), dict(UPTIME_SUMMARY_DAY="1"), dict(INVOICE_TIME="9"),
-                       dict(UPTIME_CERT_DAYS="-1"), dict(SMTP_SECURITY="tls"), dict(REPORT_UPTIME="Client B")):
+                       dict(UPTIME_CERT_DAYS="-1"), dict(SMTP_SECURITY="tls"), dict(REPORT_UPTIME="Client B"),
+                       dict(SMTP_FROM="Your Company"), dict(REPORT_TO="client"), dict(INVOICE_COPY_TO="me")):
             with self.assertRaises(ConfigError, msg=change):
                 toolkit.build(self.settings(**change), self.state, self.telegram)
 
@@ -143,11 +145,25 @@ class BuildTest(Installed):
             for name in ("report", "report:acme"):
                 jobs[name][1]()
         for call, (name, weekday, to) in zip(send.call_args_list, (("", 0, "client@"), ("acme", 4, "acme@"))):
-            settings, of, when, state = call[0]
+            settings, of, when, state, _ = call[0]
             self.assertEqual((of, when.weekday(), when.hour), (name, weekday, 9))
             self.assertLess(datetime.now() - when, timedelta(days=7))
             self.assertTrue(settings["REPORT_TO"].startswith(to))
             self.assertIs(state, self.state)
+
+    def test_a_report_that_may_not_have_arrived(self):
+        self.write("reports/acme inc.env", dict(REPORT_TO="acme@example.com", PLAUSIBLE_SITE_ID="acme.example"))
+        jobs, _ = self.build()
+        with mock.patch.object(report, "deliver", side_effect=mailer.MailError("timed out", maybe=True)), \
+                self.assertLogs("report", "WARNING"):
+            jobs["report"][1]()
+            jobs["report:acme inc"][1]()
+        self.assertEqual(self.telegram.sent, [
+            f"❓ The {job} may not have reached {to}: the mail server stopped answering halfway. To send it again:\n"
+            + files.command("report.py", *args) for job, to, args in (
+                ("weekly report", "client@example.com", []),
+                ("weekly report of acme inc", "acme@example.com", ["--client", "acme inc"]))])
+        self.assertTrue(self.telegram.sent[1].endswith(" --client 'acme inc'"))
 
     def test_a_wrong_report_says_which_one(self):
         for changes, reason in ((dict(REPORT_TO="a@example.com"), "reports/acme.env: set PLAUSIBLE_SITE_ID"),

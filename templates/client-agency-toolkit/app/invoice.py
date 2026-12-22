@@ -39,13 +39,7 @@ def run(path, settings, dry_run=False, due=None):
         return preview(path, data, settings, about or today, about)
 
     need(billing.missing_settings(settings) + mailer.missing_settings(settings))
-    billing.text(data, "client_email", required=True)
-    issued = open_issued()
-    if key:
-        kept = issued.find(key)
-        if kept:
-            raise InvoiceError(billing.already(kept))
-    record = billing.issue(data, settings, issued, today, about, key)
+    record = billing.issue(data, settings, open_issued(settings), today, about, key)
     log.info("Invoice %s sent to %s: %s", record["number"], record["to"], record["total"])
 
 
@@ -88,7 +82,7 @@ def write(path, content):
 
 def again(number, settings, to=None):
     need(mailer.missing_settings(settings))
-    issued = open_issued()
+    issued = open_issued(settings)
     with issued.locked():
         record = issued.get(number)
         if record is None:
@@ -101,8 +95,8 @@ def again(number, settings, to=None):
     log.info("Invoice %s sent again to %s", number, to or record["to"])
 
 
-def show_all():
-    records = open_issued().all()
+def show_all(settings):
+    records = open_issued(settings).all()
     for record in records:
         note = "" if record["status"] == SENT else "  (may not have arrived)"
         print(f"{record['date']}  {record['number']:<16} {record['total']:>14}  "
@@ -115,13 +109,13 @@ def need(missing):
         raise config.ConfigError(f"Invoices are off: set {', '.join(missing)} in the config file")
 
 
-def open_issued():
+def open_issued(settings):
     folder = files.state_dir()
     if not os.path.isdir(folder):
         log.warning("There is no %s (install.sh creates it): no copy is kept, and nothing says if an invoice was "
                     "already sent", folder)
         return NotKept()
-    files.step_down(folder)
+    files.step_down(folder, settings)
     return Issued(folder)
 
 
@@ -142,7 +136,7 @@ def main(argv=None):
     try:
         settings = files.load(args.config)
         if args.list:
-            show_all()
+            show_all(settings)
         elif args.again:
             again(args.again, settings, args.to)
         else:

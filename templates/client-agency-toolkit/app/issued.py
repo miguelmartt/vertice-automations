@@ -106,6 +106,12 @@ class Issued:
             f.flush()
             os.fsync(f.fileno())
         os.replace(path + ".tmp", path)
+        if fcntl is not None:  # its new name has to be on the disk too, in case the power goes off with the email out
+            folder = os.open(os.path.dirname(path), os.O_RDONLY)
+            try:
+                os.fsync(folder)
+            finally:
+                os.close(folder)
 
 
 class NotKept:

@@ -343,7 +343,9 @@ def build(settings, now, state=None):
 
 def send(settings, now, state=None):
     """Sends it now, to everybody."""
-    deliver(settings, now, state, settings.get_list("REPORT_TO"))
+    refused = deliver(settings, now, state, mailer.recipients(settings, "REPORT_TO"))
+    if refused:
+        raise ReportError(not_to(refused))
 
 
 def deliver(settings, now, state, to, reference=None):
@@ -351,24 +353,39 @@ def deliver(settings, now, state, to, reference=None):
     return mailer.send(settings, to, subject, plain, page, reference=reference)
 
 
-def send_scheduled(settings, name, when, state):
+def send_scheduled(settings, name, when, state, tell):
     """The report of a week, `when` being the time it had to go out, even if it is late. It can be tried again
-    as many times as needed: an address that already has it does not get it twice."""
+    as many times as needed: an address that already has it, or that may have it, does not get it twice.
+    tell(to) says that nobody knows whether it arrived."""
     reports = dict(state.get("reports") or {})
     until = period(when.date(), settings.get_int("REPORT_DAYS", 7))[1].isoformat()
     sent = reports.get(name) or {}
     done = sent["to"] if sent.get("until") == until else []
-    pending = [address for address in settings.get_list("REPORT_TO") if address not in done]
+    pending = [address for address in mailer.recipients(settings, "REPORT_TO") if address.addr_spec not in done]
     if not pending:
         return
-    refused = deliver(settings, when, state, pending, f"report-{name}-{until}")
-    reports[name] = {"until": until, "to": [*done, *(address for address in pending if address not in refused)]}
+    refused, lost = {}, None
+    try:
+        refused = deliver(settings, when, state, pending, f"report {name} {until}")
+    except mailer.MailError as e:
+        if not e.maybe:
+            raise
+        lost = e
+    done = [*done, *(address.addr_spec for address in pending if address.addr_spec not in refused)]
+    reports[name] = {"until": until, "to": done}
     try:
         state.set("reports", reports)
     except OSError as e:
         log.error("Could not save who has the report: %s", e)  # it is remembered until a restart
+    if lost:
+        log.warning("The report may not have arrived: %s", lost)
+        tell(mailer.listed(pending))
     if refused:
-        raise ReportError("sent, but not to " + "; ".join(f"{address} ({why})" for address, why in refused.items()))
+        raise ReportError(not_to(refused))
+
+
+def not_to(refused):
+    return "sent, but not to " + "; ".join(f"{address} ({why})" for address, why in refused.items())
 
 
 def main(argv=None):
