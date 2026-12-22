@@ -195,7 +195,7 @@ class ProbesTest(unittest.TestCase):
         fakes = {"fail2ban-client": self.fail2ban("/none")}
         self.assertTrue(self.run_probe("unban_ip.sh", "192.0.2.7", fakes=fakes, JAIL="sshd web")["ok"])
         self.assertFalse(self.run_probe("unban_ip.sh", "192.0.2.7", fakes=fakes, JAIL="sshd")["ok"])
-        self.assertFalse(self.run_probe("unban_ip.sh", "1.2.3.4; id", fakes=fakes, JAIL="sshd web")["ok"])
+        self.assertFalse(self.run_probe("unban_ip.sh", "192.0.2.4; id", fakes=fakes, JAIL="sshd web")["ok"])
 
     DNF = """
 curl-minimal.x86_64                      7.76.1-44.el9_9.1                baseos
