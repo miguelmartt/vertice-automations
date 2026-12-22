@@ -40,7 +40,7 @@ for unit in templates/*/systemd/*.service; do
   # With a wrong setting it has to say which one and stop, instead of starting again and again.
   echo "LANGUAGE=klingon" >>"$env"
   systemctl start "$name"
-  sleep 1
+  for _ in {1..60}; do systemctl is-active -q "$name" || break; sleep 1; done  # the time that Python takes to say no
   check "a wrong setting stops it" "$(systemctl show -p ExecMainStatus --value "$name")" 78
   check "and it stays stopped" "$(systemctl show -p SubState --value "$name")" failed
   journalctl -u "$name" -o cat --no-pager | grep ERROR | sed 's/^/       /'
