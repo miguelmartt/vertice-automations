@@ -9,6 +9,7 @@ from html.parser import HTMLParser
 
 import web
 from gemini import GeminiError
+from undo import Undo
 
 log = logging.getLogger("reading")
 
@@ -76,13 +77,8 @@ def page_text(markup):
 
 def decode(body, charset):
     """Bytes to text with the charset of the HTTP header, else the page's <meta charset>, else UTF-8."""
-    if not charset:
-        match = META_CHARSET.search(body[:4096])
-        charset = match.group(1).decode("ascii") if match else "utf-8"
-    try:
-        return body.decode(charset, errors="replace")
-    except LookupError:
-        return body.decode("utf-8", errors="replace")
+    match = None if charset else META_CHARSET.search(body[:4096])
+    return web.decode(body, match.group(1).decode() if match else charset)
 
 
 def read_page(url, fetch=web.fetch):
@@ -101,15 +97,15 @@ class ReadItLater:
         self.t = t
         self.now = now
         self.fetch = fetch
-        self.undo = undo
+        self.undo = undo or Undo(sheets, t)
 
     def save(self, url):
         """Summarizes the page, saves a row and returns the reply. If the page cannot be read, or Gemini does
         not answer, it is saved anyway, without a summary, so the link is not lost."""
         try:
             title, text = read_page(url, self.fetch)
-        except web.FetchError as e:
-            log.warning("Could not fetch %s: %s", url, e)
+        except Exception as e:  # whatever is wrong with the page, the link is saved
+            log.warning("Could not read %s: %s", url, e)
             title, text = "", ""
         title = title or url
         summary, reply = "", self.t("reading_unreadable")
@@ -121,7 +117,5 @@ class ReadItLater:
                 log.warning("No summary for %s: %s", url, e)
                 reply = self.t("reading_no_summary", error=e)
         row = [self.now().isoformat(timespec="seconds"), title, url, summary]
-        where = self.sheets.append(self.sheet, row)
-        if self.undo:
-            self.undo.remember(where, row, title)
+        self.undo.append(self.sheet, row, title)
         return self.t("reading_saved", title=title, summary=reply)

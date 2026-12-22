@@ -17,6 +17,9 @@ log = logging.getLogger("bot")
 
 URL = re.compile(r"https?://\S+", re.IGNORECASE)
 COMMANDS = {"month": "month", "mes": "month", "undo": "undo", "deshacer": "undo"}
+# Telegram opens the first link of a message to show a preview. An email or a page that fools Gemini could make it
+# write one with what other emails say in its address.
+NO_PREVIEW = {"is_disabled": True}
 
 
 def clean_url(url):
@@ -93,7 +96,7 @@ class Bot:
             # maybe: Google did not answer, so it may have saved it or not.
             reply = self.t("error_maybe" if getattr(e, "maybe", False) else "error", error=e)
         try:
-            self.telegram.send_long(self.chat_id, reply)
+            self.telegram.send_long(self.chat_id, reply, link_preview_options=NO_PREVIEW)
         except telegram.TelegramError as e:
             log.warning("Could not reply: %s", e)
 

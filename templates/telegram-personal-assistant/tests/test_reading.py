@@ -16,6 +16,7 @@ import reading  # noqa: E402
 import web  # noqa: E402
 from gemini import GeminiError  # noqa: E402
 from messages import Messages  # noqa: E402
+from undo import Undo  # noqa: E402
 
 web.RETRY_WAIT = 0  # the tests don't wait
 
@@ -81,7 +82,8 @@ class PageTextTest(unittest.TestCase):
         self.assertIn("Café", reading.decode(latin.encode("latin-1"), None))
         self.assertEqual(reading.decode("Café".encode("utf-8"), None), "Café")
         self.assertEqual(reading.decode("Café".encode("cp1252"), "windows-1252"), "Café")
-        self.assertEqual(reading.decode(b"abc", "no-such-charset"), "abc")
+        for charset in ("no-such-charset", "undefined", "idna", "hex"):  # the last three are not for text
+            self.assertEqual(reading.decode(b"abc", charset), "abc")
 
     def test_only_web_pages_are_read(self):
         def fetch(url, max_bytes):
@@ -132,13 +134,20 @@ class ReadItLaterTest(unittest.TestCase):
         self.assertEqual(reply, "📑 Saved: An article & more\n\nI saved the link without a summary: "
                                 "HTTP 503: The model is overloaded")
 
+    def test_whatever_is_wrong_with_a_page_the_link_is_saved(self):
+        for problem in (RecursionError("maximum recursion depth exceeded"), AssertionError("unknown status keyword")):
+            with mock.patch.object(reading, "page_text", side_effect=problem), self.assertLogs("reading", "WARNING"):
+                reply = self.save(lambda url, max_bytes: (b"<![foo]]>", "text/html", None))
+            self.assertIn("but I saved the link anyway", reply)
+        self.assertEqual(len(self.sheets.appended), 2)
+
     def test_it_can_be_undone(self):
-        undone = []
-        undo = type("Undo", (), {"remember": lambda _, *args: undone.append(args)})()
+        undo = Undo(self.sheets, Messages())
         read = reading.ReadItLater(self.sheets, "Reading list", self.ai, Messages(), lambda: NOW,
                                    lambda url, max_bytes: (PAGE.encode(), "text/html", None), undo)
         read.save("https://example.com/")
-        self.assertEqual(undone, [("'Reading list'!A2:D2", self.sheets.appended[0][1], "An article & more")])
+        self.assertEqual(undo.rows, [{"range": "'Reading list'!A2:D2", "row": self.sheets.appended[0][1],
+                                      "name": "An article & more"}])
 
     def test_a_page_without_text(self):
         reply = self.save(lambda url, max_bytes: (b"<html><title>App</title><script>app()</script></html>",
@@ -176,8 +185,9 @@ class FetchTest(unittest.TestCase):
     def test_only_http_urls(self):
         for url in ("file:///etc/passwd", "ftp://example.com/x", "example.com", "http://[::1/",
                     "http://example.com:x/"):
-            with self.assertRaises(web.FetchError):
-                web.fetch(url, 10)
+            with self.assertRaises(web.FetchError) as ctx:
+                web.fetch(url + "?key=SECRET", 10)
+            self.assertNotIn("SECRET", str(ctx.exception))  # it goes to the log
 
     def test_errors_become_fetch_errors(self):
         with mock.patch.object(web.opener, "open", side_effect=TimeoutError("timed out")) as opened:
@@ -196,6 +206,53 @@ class FetchTest(unittest.TestCase):
         with mock.patch.object(web.opener, "open", side_effect=[failed(404)]):
             with self.assertRaisesRegex(web.FetchError, "HTTP 404"):
                 web.fetch("https://example.com/", 10)
+
+    def test_a_page_that_never_ends(self):
+        """For real, in this computer: a byte now and then, so that the connection never times out."""
+        stop = threading.Event()
+
+        class Site(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.end_headers()
+                while not stop.wait(0.02):
+                    self.wfile.write(b"x")
+
+            def log_message(self, *args):
+                pass
+
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Site) as server:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            with mock.patch.object(web, "MAX_SECONDS", 0.3):
+                body = web.fetch(f"http://127.0.0.1:{server.server_port}/", 100_000)[0]
+            stop.set()
+            server.shutdown()
+        self.assertRegex(body, b"^x+$")
+
+    def test_a_server_that_does_not_close_the_connection(self):
+        """It says how much it sends, and that is all that is waited for."""
+        class Site(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Length", "3")
+                self.end_headers()
+                self.wfile.write(b"abc")
+                self.wfile.flush()
+                done.wait(5)
+
+            def log_message(self, *args):
+                pass
+
+        done = threading.Event()
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Site) as server:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            body = web.fetch(f"http://127.0.0.1:{server.server_port}/", 100, timeout=1)[0]
+            done.set()
+            server.shutdown()
+        self.assertEqual(body, b"abc")
 
     def test_redirects(self):
         """For real, in this computer: Python only follows a 308 on its own since 3.11."""

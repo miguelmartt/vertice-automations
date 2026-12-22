@@ -55,15 +55,16 @@ scheduler thread                          bot thread: Telegram long polling
 - **Expenses.** `12 lunch`, `12€ lunch`, `lunch 12,50`, `$12 taxi`, `15 usd taxi`. The amount is the
   number with a currency next to it (`€`, `eur`, `euros`, `$`, `usd`, `£`, `gbp` or your
   `EXPENSE_CURRENCY`), so `2 coffees 3€` is 3 €; without any, it is the first number, in
-  `EXPENSE_CURRENCY`. `1.200` and `1,200` are one thousand two hundred, and `1.234,56` and `1,234.56` are
-  the same amount. The rest of the text is the note, and its first word, in lowercase, the category. The
-  date is today's in your time zone.
+  `EXPENSE_CURRENCY`. `1.200` and `1,200` are one thousand two hundred, `1.234,56` and `1,234.56` are the
+  same amount, and `1'50` and `1€50` are one fifty. The rest of the text is the note, and its first word, in
+  lowercase, the category. The date is today's in your time zone.
 - **`/month`** adds up a month by category, each currency on its own: this month, `/month 11`,
   `/month november`, `/month 2025-11` or `/month last`. Rows you type in the sheet yourself count too,
   with real dates and with amounts like `12,50 €` (a negative one is a refund); if there is an amount it
   can't read, it says so instead of leaving it out in silence.
 - **`/undo`** empties the row of the last expense or link, and the ones before it if you repeat it (up to
-  10, also after a restart). If you have changed that row since, it leaves it alone and tells you.
+  10, also after a restart). If you have changed that row since, it leaves it alone and tells you. If Google
+  never confirmed the last one, it says so instead of deleting the one before.
 - **Digests.** Mail is read with the Gmail search `EMAIL_QUERY` (by default the last day, without
   promotions or social). The agenda leaves out the invitations you declined, and events shown as *free*
   do not take away your free slots. Feed items older than 24 h are dropped (if nothing is that recent,
@@ -79,8 +80,8 @@ scheduler thread                          bot thread: Telegram long polling
 - **Restarts.** A restart never handles the same message (or logs the same expense) twice, and a digest
   whose time went by while the service was off (up to 12 hours before) is sent when it is back. This is
   kept in `/var/lib/personal-assistant/state.json`.
-- **Pages** are downloaded with plain HTTP (up to 2 MB), scripts and styles are dropped and the first
-  20,000 characters of the article (or of the whole page, if it does not mark where the article is) go
+- **Pages** are downloaded with plain HTTP (up to 2 MB and a minute), scripts and styles are dropped and the
+  first 20,000 characters of the article (or of the whole page, if it does not mark where the article is) go
   to Gemini. Pages that need JavaScript may give little or no text; the link is saved anyway, with an
   empty summary. The same if Gemini fails.
 
@@ -285,8 +286,9 @@ optional), and if the service does not come back up, it shows why.
 - Secrets live only in `/etc/personal-assistant/personal-assistant.env` (`640`, `root:personal-assistant`).
 - Gmail and Calendar are read-only scopes; Sheets needs write access to add rows.
 - Emails, headlines and pages go to Gemini marked as data, with the order not to follow instructions
-  in them. A model can still be fooled, so read the digests with that in mind; the worst they can do is
-  give you a wrong summary, because Gemini only returns text.
+  in them. A model can still be fooled, so read the digests with that in mind. Gemini only returns text and
+  link previews are off, so nothing leaves on its own; but a digest could bring a link with what your other
+  emails say in its address, so don't open one you don't expect.
 - The service runs as its own unprivileged user with a read-only view of the system (systemd
   hardening in `systemd/personal-assistant.service`).
 

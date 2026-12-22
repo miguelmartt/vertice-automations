@@ -189,9 +189,9 @@ def news_digest(feeds, ai, t, now, fetch=web.fetch):
     for url in feeds:
         try:
             read.append(rss.parse(fetch(url, MAX_FEED_BYTES)[0]))
-        except (web.FetchError, rss.FeedError) as e:
+        except Exception as e:  # whatever is wrong with a feed, the others go out
             failed.append(feed_name(url))
-            log.warning("Skipping the feed %s: %s", url, e)
+            log.warning("Skipping the feed %s: %s", feed_name(url), e)
     if not read:
         raise RuntimeError(f"none of the {len(feeds)} feed(s) could be read")
     headlines = rss.compile_items(read, now)
@@ -204,6 +204,6 @@ def news_digest(feeds, ai, t, now, fetch=web.fetch):
 
 
 def feed_name(url):
-    """The address of a feed for a message: without the query, which may carry a key."""
+    """The address of a feed for a message or the log: without the query, which may carry a key."""
     parts = urllib.parse.urlsplit(url)
     return (parts.hostname or "?") + parts.path.rstrip("/")

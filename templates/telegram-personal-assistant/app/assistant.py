@@ -25,7 +25,7 @@ import scheduler
 import state
 import telegram
 import web
-from bot import Bot
+from bot import NO_PREVIEW, Bot
 from expenses import Expenses
 from reading import ReadItLater
 from undo import Undo
@@ -96,11 +96,14 @@ class Settings:
         self.times = {name: (cfg.get_str(key), parse_time(cfg.get_str(key), key))
                       for name, key in (("calendar", "CALENDAR_DIGEST_TIME"), ("email", "EMAIL_DIGEST_TIME"),
                                         ("news", "NEWS_DIGEST_TIME")) if name in self.on}
-        self.calendar_id = cfg.get_str("CALENDAR_ID", "primary")
-        self.work_hours = (parse_time(cfg.get_str("CALENDAR_WORK_START", "09:00"), "CALENDAR_WORK_START"),
-                           parse_time(cfg.get_str("CALENDAR_WORK_END", "19:00"), "CALENDAR_WORK_END"))
-        self.email_query = cfg.get_str("EMAIL_QUERY", DEFAULT_EMAIL_QUERY)
-        self.email_limit = cfg.get_int("EMAIL_MAX_MESSAGES", 25, 1, 500)
+        # Those of a digest that is off are not looked at: a wrong one there must not stop the rest.
+        if "calendar" in self.on:
+            self.calendar_id = cfg.get_str("CALENDAR_ID", "primary")
+            self.work_hours = (parse_time(cfg.get_str("CALENDAR_WORK_START", "09:00"), "CALENDAR_WORK_START"),
+                               parse_time(cfg.get_str("CALENDAR_WORK_END", "19:00"), "CALENDAR_WORK_END"))
+        if "email" in self.on:
+            self.email_query = cfg.get_str("EMAIL_QUERY", DEFAULT_EMAIL_QUERY)
+            self.email_limit = min(cfg.get_int("EMAIL_MAX_MESSAGES", 25, 1), 500)  # Gmail gives no more
         self.feeds = cfg.get_list("RSS_FEEDS")
         self.expenses_sheet = cfg.get_str("EXPENSES_SHEET")
         self.currency = cfg.get_str("EXPENSE_CURRENCY", "€")
@@ -116,7 +119,7 @@ def build(cfg, tg=None, store=None):
     t = s.t
 
     def send(text):
-        s.telegram.send_long(s.chat_id, text)
+        s.telegram.send_long(s.chat_id, text, link_preview_options=NO_PREVIEW)
 
     sched = scheduler.Scheduler(
         s.tz,

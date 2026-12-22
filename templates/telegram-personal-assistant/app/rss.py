@@ -9,6 +9,8 @@ import xml.etree.ElementTree as ET
 from collections import namedtuple
 from datetime import datetime, timedelta, timezone
 
+import web
+
 Item = namedtuple("Item", "title link date summary")
 
 RECENT = timedelta(hours=24)
@@ -16,6 +18,7 @@ MAX_ITEMS = 40
 TAG = re.compile(r"<[^<>]+>")
 DOCTYPE = re.compile(rb"<!DOCTYPE[^>\[]*(?:\[.*?\]\s*)?>", re.DOTALL)
 ENTITY = re.compile(rb"&([A-Za-z][A-Za-z0-9]{1,30});")
+ENCODING = re.compile(rb"""\s*<\?xml\s[^>]*?encoding\s*=\s*["']\s*([\w.:-]+)""")
 
 DATE_TAGS = ("pubDate", "published", "date", "issued", "updated", "modified")  # by preference
 SUMMARY_TAGS = ("description", "summary", "content", "encoded")  # encoded = <content:encoded>
@@ -41,7 +44,7 @@ def parse_date(value):
         return None
     try:
         when = email.utils.parsedate_to_datetime(value)
-    except (TypeError, ValueError, IndexError):
+    except (TypeError, ValueError, IndexError, OverflowError):
         try:
             when = datetime.fromisoformat(value.replace("Z", "+00:00"))
         except ValueError:
@@ -88,8 +91,13 @@ def parse(data):
     match = DOCTYPE.match(data, start) if start >= 0 else None
     if match:
         data = data[:start] + data[match.end():]
+    data = ENTITY.sub(_character, data)
+    match = ENCODING.match(data)
+    if match and match.group(1).lower() not in (b"utf-8", b"utf-16"):
+        # Python knows more encodings than the XML parser, and by more names.
+        data = web.decode(data, match.group(1).decode())
     try:
-        root = ET.fromstring(ENTITY.sub(_character, data))
+        root = ET.fromstring(data)
     except ET.ParseError as e:
         raise FeedError(f"not a valid feed: {e}") from None
     return [_item(el) for el in root.iter() if _name(el) in ("item", "entry")]

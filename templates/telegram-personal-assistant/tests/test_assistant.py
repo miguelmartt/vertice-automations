@@ -49,9 +49,11 @@ def make_config(**changes):
 class FakeTelegram:
     def __init__(self):
         self.sent = []
+        self.extra = []
 
-    def send_long(self, chat_id, text):
+    def send_long(self, chat_id, text, **extra):
         self.sent.append((chat_id, text))
+        self.extra.append(extra)
 
 
 class FakeResponse(io.BytesIO):
@@ -169,7 +171,16 @@ class BuildTest(unittest.TestCase):
             self.assertTrue(sched.run("calendar", job))
         self.assertTrue(tg.sent[1][1].startswith("🗓️ Agenda de hoy"))
         self.assertEqual(tg.sent[2][1], "✅ Vuelve a funcionar la agenda del día.")
+        # No link previews: Telegram would open a link that an email has managed to put in the digest.
+        self.assertEqual(tg.extra, [{"link_preview_options": {"is_disabled": True}}] * 3)
 
+    def test_the_settings_of_a_digest_that_is_off(self):
+        """They were not looked at before 1.1.0, so there can be anything in them. They must not stop the rest."""
+        off = {"EMAIL_DIGEST_TIME": "", "CALENDAR_DIGEST_TIME": "", "EMAIL_MAX_MESSAGES": "all", "CALENDAR_WORK_START": "9"}
+        self.assertEqual([name for name, _, _ in build(make_config(**off))[1].jobs], ["news"])
+        for asked, limit in (("1000", 500), ("20", 20)):
+            settings = assistant.Settings(make_config(EMAIL_MAX_MESSAGES=asked), FakeTelegram())
+            self.assertEqual(settings.email_limit, limit)
 
     def test_what_the_bot_gets(self):
         store = mock.Mock(get=lambda key, default=None: default)
@@ -264,6 +275,12 @@ class CommandLineTest(unittest.TestCase):
         self.assertIn("FAIL Read-it-later: that Google account can't open a spreadsheet with this SPREADSHEET_ID", out)
         self.assertIn("FAIL Feed example.org/rss: HTTP 404", out)
         self.assertIn("3 things to fix", out)
+
+    def test_the_key_of_a_feed_is_not_shown(self):
+        """The output of --check is what people paste when they ask for help."""
+        code, out = self.run_main("--check", RSS_FEEDS="example.com/feed?key=SECRET,https://example.org:x/rss?key=SECRET")
+        self.assertEqual(out.count("FAIL Feed"), 2, out)
+        self.assertNotIn("SECRET", out)
 
     def test_wrong_settings(self):
         for broken in ({"LANGUAGE": "fr"}, {"TELEGRAM_BOT_TOKEN": "REPLACE_ME"}, {"NEWS_DIGEST_TIME": "8"}):
