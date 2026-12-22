@@ -4,7 +4,9 @@ Every function takes the probe results ({name: JSON}, see snapshot.PROBES) and a
 text. They do no I/O, so they are easy to test.
 """
 
+import re
 from datetime import timedelta
+from statistics import median
 
 import fmt
 from fmt import esc, light
@@ -39,10 +41,46 @@ def root_disk(system):
     return next((d for d in disks if d["mount"] == "/"), disks[0] if disks else None)
 
 
-def ssl_state(days, ctx):
-    if days < ctx.ssl_days:
+def label(name):
+    """Short name of an entry of the services probe: a website without https://, a container without its prefix."""
+    return fmt.host(name) if "://" in name else name.replace(CONTAINER, "", 1) if name.startswith(CONTAINER) else name
+
+
+def problem(name, state):
+    """What is wrong with an entry of the services probe («answers 503»), or None if it is fine."""
+    state = str(state)
+    if state.startswith("OK"):
+        return None
+    why = state[5:-1] if state.startswith("FAIL(") else ""
+    if "://" in name:
+        if "site_" + why in SITE_PROBLEMS:
+            return t("site_" + why)
+        return t("site_code", code=esc(why)) if why not in ("", "000") else t("site_no_answer")
+    if name.startswith(CONTAINER):
+        return t("ctr_" + why) if why in CONTAINER_PROBLEMS else t("ctr_stopped", state=esc(why or "?"))
+    return t("stopped")
+
+
+CONTAINER = "container:"
+SITE_PROBLEMS = ("site_dns", "site_refused", "site_timeout", "site_tls")
+CONTAINER_PROBLEMS = ("unhealthy", "missing", "docker")
+
+
+def ssl_state(cert, ctx):
+    if cert["days"] < ctx.ssl_days or cert.get("unreadable"):
         return "bad"
-    return "warn" if days < 2 * ctx.ssl_days else "ok"
+    return "warn" if cert["days"] < 2 * ctx.ssl_days or cert.get("not_reloaded") else "ok"
+
+
+def ssl_issue(cert, about_to_expire="issue_ssl"):
+    """What there is to say about a certificate. about_to_expire is the text for the usual case."""
+    if cert.get("unreadable"):
+        return t("ssl_unreadable", name=esc(cert["name"]))
+    if cert["days"] < 0:
+        return t("ssl_expired", name=esc(cert["name"]))
+    if cert.get("not_reloaded"):
+        return t("ssl_not_reloaded", name=esc(cert["name"]), days=cert["days"])
+    return t(about_to_expire, name=esc(cert["name"]), days=cert["days"])
 
 
 def backups_summary(b, ctx):
@@ -54,8 +92,38 @@ def backups_summary(b, ctx):
             continue
     files.sort(key=lambda item: item[0])
     today = [f for _, f in files if f["Name"].startswith(b.get("prefix", "") + b["today"])]
+    trouble, usual = backup_trouble([f for _, f in files], today)
     return {"today": bool(today), "count": len(files), "newest": files[-1] if files else None,
-            "recent": files[-5:][::-1]}
+            "recent": files[-5:][::-1], "trouble": trouble, "usual": usual}
+
+
+def backup_trouble(files, today):
+    """(what is wrong with today's backup, its usual size): missing, empty, small or None.
+
+    Small is under half of the usual size (the median of the earlier ones). Each file is compared with the
+    ones of its own kind, the same name but for the digits, so a database is not measured against the files.
+    """
+    if not today:
+        return "missing", None
+    for f in today:
+        size = f.get("Size", 0)
+        kind = re.sub(r"\d+", "#", f["Name"])
+        before = [x.get("Size", 0) for x in files if x not in today and re.sub(r"\d+", "#", x["Name"]) == kind]
+        if size <= 0:
+            return "empty", None
+        if len(before) >= 3 and size < median(before) / 2:
+            return "small", {"size": size, "usual": median(before)}
+    return None, None
+
+
+def container_state(c, docker):
+    """ok, done (a task that finished well) or bad (stopped, or unhealthy), for one line of docker ps."""
+    status = c.get("Status") or ""
+    if c.get("State") == "running":
+        return "bad" if "(unhealthy)" in status else "ok"
+    # Something meant to be always running that ends without an error is still stopped.
+    policy = (docker.get("restart") or {}).get(c.get("Names"), "always")
+    return "done" if status.startswith("Exited (0)") and policy in ("no", "on-failure", "") else "bad"
 
 
 def assess(data, ctx):
@@ -64,14 +132,17 @@ def assess(data, ctx):
     s = usable(data, "services")
     if s:
         for name, state in s["checks"].items():
-            if not str(state).startswith("OK"):
-                bad.append(t("issue_down", name=esc(fmt.host(name))))
+            if problem(name, state):
+                bad.append(t("issue_down", name=esc(label(name))))
     system = usable(data, "system")
     if system:
         for disk in system.get("disks") or []:
             state = fmt.level(disk["pct"], ctx.resource_pct)
             if state != "ok":
                 (bad if state == "bad" else warn).append(t("issue_disk", mount=esc(disk["mount"]), pct=disk["pct"]))
+            state = fmt.level(disk.get("inodes_pct", 0), ctx.resource_pct)
+            if state != "ok":
+                (bad if state == "bad" else warn).append(t("issue_inodes", mount=esc(disk["mount"]), pct=disk["inodes_pct"]))
         state = fmt.level(ram_pct(system), ctx.resource_pct)
         if state != "ok":
             (bad if state == "bad" else warn).append(t("issue_ram", pct=round(ram_pct(system))))
@@ -80,26 +151,42 @@ def assess(data, ctx):
     ssl = usable(data, "ssl")
     if ssl:
         for cert in ssl["certs"]:
-            if cert["days"] < ctx.ssl_days:
-                bad.append(t("issue_ssl", name=esc(cert["name"]), days=cert["days"]))
+            if ssl_state(cert, ctx) == "bad":
+                bad.append(ssl_issue(cert))
+            elif cert.get("not_reloaded"):
+                warn.append(ssl_issue(cert))
     b = usable(data, "backups")
-    if b and not backups_summary(b, ctx)["today"] and ctx.now.hour >= ctx.backup_hour:
-        bad.append(t("issue_backup"))
+    if b:
+        summary = backups_summary(b, ctx)
+        if summary["trouble"] == "missing" and ctx.now.hour >= ctx.backup_hour:
+            bad.append(t("issue_backup"))
+        elif summary["trouble"] == "empty":
+            bad.append(t("issue_backup_empty"))
+        elif summary["trouble"] == "small":
+            warn.append(t("issue_backup_small", **sizes(summary)))
     u = usable(data, "updates")
     if u:
         if u["security"]:
             warn.append(plural("warn_security", u["security"]))
         if u.get("reboot_required"):
             warn.append(t("warn_reboot"))
+        if not u.get("fresh", True):
+            warn.append(t("warn_updates_old"))
     docker = usable(data, "docker")
     if docker:
         for c in docker.get("containers") or []:
-            if c.get("State") != "running":
-                warn.append(t("warn_container", name=esc(c.get("Names", "?"))))
+            if container_state(c, docker) == "bad":
+                unhealthy = c.get("State") == "running"
+                warn.append(t("warn_container_unhealthy" if unhealthy else "warn_container", name=esc(c.get("Names", "?"))))
     for name, d in data.items():
         if isinstance(d, dict) and "error" in d:
             warn.append(t("warn_probe", what=t("name_" + name)))
     return bad, warn
+
+
+def sizes(summary):
+    """The size of today's backup and the usual one, ready to read."""
+    return {name: fmt.size(value) for name, value in summary["usual"].items()}
 
 
 # ── Lines shared by the report and the panels ─────────────────────────────────────────────────────
@@ -107,22 +194,20 @@ def assess(data, ctx):
 def service_lines(s, detailed=False):
     units, sites = [], []
     for name, state in s["checks"].items():
-        ok = str(state).startswith("OK")
+        wrong = problem(name, state)
         if "://" not in name:
             if detailed:
-                units.append(f"{light('ok' if ok else 'bad')} <b>{esc(name)}</b> · {t('running' if ok else 'stopped')}")
+                units.append(f"{light('bad' if wrong else 'ok')} <b>{esc(label(name))}</b> · {wrong or t('running')}")
             else:
-                units.append(f"{light('ok' if ok else 'bad')} {esc(name)}")
+                units.append(f"{light('bad' if wrong else 'ok')} {esc(label(name))}")
             continue
         ms = (s.get("ms") or {}).get(name)
-        if ok:
+        if wrong:
+            sites.append(f"{light('bad')} <b>{esc(label(name))}</b> · {wrong}")
+        else:
             state_ = "warn" if ms and ms > 2000 else "ok"
             speed = f" <code>{fmt.number(ms)} ms</code>" if ms is not None else ""
-            sites.append(f"{light(state_)} <b>{esc(fmt.host(name))}</b>{speed}")
-        else:
-            code = str(state)[5:-1] if str(state).startswith("FAIL(") else ""
-            reason = t("site_code", code=esc(code)) if code and code != "000" else t("site_no_answer")
-            sites.append(f"{light('bad')} <b>{esc(fmt.host(name))}</b> · {reason}")
+            sites.append(f"{light(state_)} <b>{esc(label(name))}</b>{speed}")
     if detailed:
         return units + sites
     return ([" · ".join(units)] if units else []) + sites
@@ -163,6 +248,10 @@ def backup_lines(b, ctx):
     if not s["newest"]:
         return [f"{light('bad')} {t('bk_none')}"]
     when, newest = s["newest"]
+    if s["trouble"] == "empty":
+        return [f"{light('bad')} {t('issue_backup_empty')}"]
+    if s["trouble"] == "small":
+        return [f"{light('warn')} {t('issue_backup_small', **sizes(s))}"]
     if s["today"]:
         return [f"{light('ok')} " + t("bk_today", time=fmt.clock(when), size=fmt.size(newest["Size"]), count=s["count"])]
     state = "bad" if ctx.now.hour >= ctx.backup_hour else "warn"
@@ -173,15 +262,19 @@ def ssl_lines(ssl, ctx):
     certs = sorted(ssl["certs"], key=lambda c: c["days"])
     if not certs:
         return [t("ssl_none")]
+    odd = [c for c in certs if c["days"] < 0 or c.get("not_reloaded")]
+    if odd:
+        return [f"{light(ssl_state(c, ctx))} {ssl_issue(c)}" for c in odd]
     first = certs[0]
-    return [f"{light(ssl_state(first['days'], ctx))} " + plural("ssl_summary", len(certs), days=first["days"],
-                                                                 name=esc(first["name"]))]
+    return [f"{light(ssl_state(first, ctx))} " + plural("ssl_summary", len(certs), days=first["days"],
+                                                         name=esc(first["name"]))]
 
 
 def docker_stats(docker):
     return {s.get("Name"): s for s in docker.get("stats") or []}
 
 
+DOCKER_LIGHTS = {"ok": light("ok"), "bad": light("bad"), "done": "⚪"}
 DOCKER_UNITS = {"b": 1, "kb": 1000, "kib": 1024, "mb": 1000 ** 2, "mib": 1024 ** 2, "gb": 1000 ** 3, "gib": 1024 ** 3}
 
 
@@ -199,10 +292,20 @@ def docker_mem(stat):
 def docker_lines(docker):
     stats = docker_stats(docker)
     lines = []
-    for c in (docker.get("containers") or [])[:5]:
-        running = c.get("State") == "running"
-        extra = docker_mem(stats.get(c.get("Names"))) if running else t("stopped")
-        lines.append(f"{light('ok' if running else 'bad')} {esc(c.get('Names', '?'))} · {extra}")
+    # The ones with a problem first: only five fit in the report.
+    order = {"bad": 0, "ok": 1, "done": 2}
+    containers = sorted(docker.get("containers") or [], key=lambda c: order[container_state(c, docker)])
+    for c in containers[:5]:
+        state = container_state(c, docker)
+        if state == "done":
+            extra = t("docker_done")
+        elif c.get("State") != "running":
+            extra = t("stopped")
+        else:
+            extra = t("docker_unhealthy") if state == "bad" else docker_mem(stats.get(c.get("Names")))
+        lines.append(f"{DOCKER_LIGHTS[state]} {esc(c.get('Names', '?'))} · {extra}")
+    if len(containers) > 5:
+        lines.append(t("and_more", n=len(containers) - 5))
     return lines or [t("docker_none")]
 
 
@@ -214,6 +317,8 @@ def update_lines(u):
         lines.append(t("upd_none"))
     if u.get("reboot_required"):
         lines.append(t("upd_reboot"))
+    if not u.get("fresh", True):
+        lines.append(f"{light('warn')} {t('warn_updates_old')}")
     return lines
 
 
@@ -290,6 +395,8 @@ def resources(data, ctx):
     for disk in system.get("disks") or []:
         lines.append(fmt.meter(t("lbl_disk"), disk["pct"]) + f" {esc(disk['mount'])} · "
                      + t("of", used=fmt.size(disk["used"]), total=fmt.size(disk["size"])))
+        if fmt.level(disk.get("inodes_pct", 0), ctx.resource_pct) != "ok":
+            lines.append(fmt.meter(t("lbl_inodes"), disk["inodes_pct"], 6) + f" {esc(disk['mount'])}")
     load = " · ".join(fmt.number(x, 2) for x in system["load"])
     lines += ["", t("load_detail", load=load, cores=system["cores"]),
               t("uptime_detail", uptime=fmt.duration(system["uptime_s"]), os=esc(system.get("os") or "Linux"),
@@ -307,6 +414,9 @@ def security(data, ctx):
         lines += [t("f2b_now", n=f2b["cur_banned"], jail=esc(f2b["jail"])),
                   t("f2b_24h", n=f2b.get("bans_24h", 0)),
                   t("f2b_total", n=f2b["tot_banned"])]
+        if len(f2b.get("jails") or []) > 1:
+            lines += [t("f2b_jail_item", name=esc(j["name"]), now=j["cur_banned"], new=j["bans_24h"], total=j["tot_banned"])
+                      for j in f2b["jails"]]
     if ssh:
         lines += ["", t("ssh_accepted", n=ssh["accepted"]), plural("sec_failed", ssh["failed"])]
         if ssh.get("last"):
@@ -341,8 +451,11 @@ def ssl(data, ctx):
         return frame("title_ssl", unavailable(data, "ssl"), ctx)
     lines = []
     for cert in sorted(s["certs"], key=lambda c: c["days"]):
+        if cert["days"] < 0 or cert.get("not_reloaded"):
+            lines.append(f"{light(ssl_state(cert, ctx))} {ssl_issue(cert)}")
+            continue
         expires = ctx.now + timedelta(days=cert["days"])
-        lines.append(f"{light(ssl_state(cert['days'], ctx))} <b>{esc(cert['name'])}</b>")
+        lines.append(f"{light(ssl_state(cert, ctx))} <b>{esc(cert['name'])}</b>")
         lines.append("    " + t("ssl_item", days=cert["days"], day=expires.day,
                                  month=t("months").split(",")[expires.month - 1]))
     return frame("title_ssl", lines or [t("ssl_none")], ctx)
@@ -355,9 +468,12 @@ def docker(data, ctx):
     stats = docker_stats(d)
     lines = []
     for c in d.get("containers") or []:
-        running = c.get("State") == "running"
-        state = t("running") if running else f"{t('stopped')} ({esc(c.get('Status', ''))})"
-        lines.append(f"{light('ok' if running else 'bad')} <b>{esc(c.get('Names', '?'))}</b> · {state}")
+        running, kind = c.get("State") == "running", container_state(c, d)
+        if running:
+            state = t("docker_unhealthy") if kind == "bad" else t("running")
+        else:
+            state = f"{t('docker_done') if kind == 'done' else t('stopped')} ({esc(c.get('Status', ''))})"
+        lines.append(f"{DOCKER_LIGHTS[kind]} <b>{esc(c.get('Names', '?'))}</b> · {state}")
         s = stats.get(c.get("Names")) or {}
         if running and s:
             lines.append("    " + t("docker_usage", cpu=esc(s.get("CPUPerc", "?")), mem=docker_mem(s)))

@@ -14,12 +14,17 @@ def context(now=NOW, **kwargs):
 
 
 class FakeTelegram:
+    """fails maps a Bot API method to the exception it raises."""
+
     def __init__(self):
         self.sent = []
         self.edits = []
         self.calls = []
+        self.fails = {}
 
     def send(self, chat_id, text, markdown=False, html=False, **extra):
+        if "sendMessage" in self.fails:
+            raise self.fails["sendMessage"]
         self.sent.append({"chat_id": chat_id, "text": text, "html": html, **extra})
 
     def send_long(self, chat_id, text, **extra):
@@ -30,6 +35,8 @@ class FakeTelegram:
 
     def call(self, method, params=None, timeout=30):
         self.calls.append((method, params))
+        if method in self.fails:
+            raise self.fails[method]
         return True
 
     @property
@@ -53,8 +60,8 @@ class FakeProbes:
 
 
 class MemoryState:
-    def __init__(self):
-        self.data = {}
+    def __init__(self, **data):
+        self.data = data
 
     def get(self, key, default=None):
         return self.data.get(key, default)

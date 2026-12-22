@@ -76,6 +76,58 @@ class AssessTest(unittest.TestCase):
         self.assertEqual(panels.assess(d, context(now=NOW.replace(hour=5)))[0], [])
         self.assertEqual(panels.assess(d, context())[0], ["No backup from today"])
 
+    def test_a_backup_that_is_there_but_no_good(self):
+        d = data()
+        files = [{"Name": f"{kind}-2026-10-{day}.gz", "Size": size, "ModTime": f"2026-10-{day}T03:30:01Z"}
+                 for day in (27, 28, 29, 30) for kind, size in (("backup-files", 5_000_000), ("backup-db", 9_000))]
+        d["backups"] = dict(d["backups"], prefix="", files=files)
+        files[-1]["Name"] = "2026-10-30-db"  # today's, without earlier ones of its kind
+        self.assertEqual(panels.assess(d, context()), ([], []))
+        d["backups"]["prefix"] = "backup-"
+        for f in files:
+            f["Name"] = f"backup-{f['ModTime'][:10]}_{'files' if f['Size'] > 10_000 else 'db'}.gz"
+        self.assertEqual(panels.assess(d, context()), ([], []))  # the small one is always small
+        files[-1]["Size"] = 100
+        self.assertEqual(panels.assess(d, context()), ([], ["Today's backup is much smaller than usual: 100 B, usually 8.8 KB"]))
+        self.assertIn("🟡 Today's backup is much smaller", panels.full(d, context()))
+        files[-1]["Size"] = 0
+        self.assertEqual(panels.assess(d, context()), (["Today's backup is empty"], []))
+        self.assertIn("🔴 Today's backup is empty", panels.backups(d, context()))
+
+    def test_certificates(self):
+        d = data(ssl={"certs": [{"name": "a", "days": 20}, {"name": "b", "days": 25, "not_reloaded": True},
+                                {"name": "c", "days": -1, "unreadable": True}, {"name": "d", "days": -2}]})
+        bad, warn = panels.assess(d, context())
+        self.assertEqual(bad, ["The <b>c</b> certificate can't be read", "The <b>d</b> certificate has expired"])
+        self.assertEqual(warn, ["<b>b</b> still serves its old certificate (25 days left): reload the web server"])
+        for text in (panels.full(d, context()), panels.ssl(d, context())):
+            self.assertIn("🔴 The <b>d</b> certificate has expired", text)
+            self.assertIn("🟡 <b>b</b> still serves its old certificate", text)
+
+    def test_containers(self):
+        def container(name, state, status):
+            return {"Names": name, "State": state, "Status": status, "Image": "x"}
+
+        d = data(docker={"configured": True, "stats": [], "restart": {"backup-job": "no", "web": "always"}, "containers": [
+            container("app", "running", "Up 9 days (healthy)"), container("backup-job", "exited", "Exited (0) 3 hours ago"),
+            container("web", "exited", "Exited (0) 2 minutes ago"), container("db", "running", "Up 2 hours (unhealthy)"),
+            container("old-job", "exited", "Exited (0) 2 days ago"), container("cron", "exited", "Exited (1) 1 hour ago")]})
+        self.assertEqual(panels.assess(d, context())[1], [
+            "Container <b>web</b> is not running", "Container <b>db</b> is unhealthy",
+            "Container <b>old-job</b> is not running", "Container <b>cron</b> is not running"])
+        report = panels.full(d, context())
+        self.assertLess(report.index("🔴 db · unhealthy"), report.index("🟢 app"))  # the ones with a problem first
+        self.assertIn("…and 1 more", report)
+        self.assertIn("⚪ <b>backup-job</b> · finished (Exited (0) 3 hours ago)", panels.docker(d, context()))
+
+    def test_inodes_and_package_lists(self):
+        d = data()
+        d["system"] = dict(d["system"], disks=[{"mount": "/", "size": 1, "used": 1, "pct": 5, "inodes_pct": 97}])
+        d["updates"] = dict(d["updates"], fresh=False)
+        self.assertEqual(panels.assess(d, context()), (["/ is running out of inodes: 97% used"], [
+            "The package lists could not be refreshed: the pending updates may be out of date"]))
+        self.assertIn("Inodes ▰▰▰▰▰▰▰▰▰▰  97%</code> /", panels.resources(d, context()))
+
     def test_names_from_the_server_are_escaped(self):
         d = data()
         d["services"] = {"checks": {"<script>": "FAIL"}}
@@ -127,6 +179,16 @@ class PanelsTest(unittest.TestCase):
         text = panels.security(data(), context())
         self.assertIn("<pre>192.0.2.7\n198.51.100.9</pre>", text)
         self.assertIn("• root · publickey · 08:12 from <code>203.0.113.5</code>", text)
+
+    def test_security_with_several_jails(self):
+        d = data()
+        self.assertNotIn("• sshd:", panels.security(d, context()))
+        d["fail2ban"] = dict(d["fail2ban"], jail="sshd, web", jails=[
+            {"name": "sshd", "cur_banned": 2, "tot_banned": 150, "bans_24h": 4},
+            {"name": "web", "cur_banned": 0, "tot_banned": 6, "bans_24h": 0}])
+        text = panels.security(d, context())
+        self.assertIn("(sshd, web)", text)
+        self.assertIn("• web: 0 now · 0 in 24 h · 6 in total", text)
 
     def test_down_site_shows_the_code(self):
         d = data(services={"checks": {"https://example.com": "FAIL(503)", "https://down.example.com": "FAIL(000)"}})

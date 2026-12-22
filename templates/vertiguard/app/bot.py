@@ -56,7 +56,7 @@ def back_to_menu():
 
 
 class Bot:
-    def __init__(self, telegram, chat_id, snapshot, probes, context, gemini=None, report_hour=9):
+    def __init__(self, telegram, chat_id, snapshot, probes, context, gemini=None, report_hour=9, state=None):
         self.tg = telegram
         self.chat_id = chat_id
         self.snapshot = snapshot
@@ -64,6 +64,7 @@ class Bot:
         self.context = context  # callable → panels.Context with the current time
         self.gemini = gemini
         self.report_hour = report_hour
+        self.state = state
         self.memory = deque(maxlen=20)  # the last 10 exchanges with Gemini
         self.commands = command_names()
 
@@ -81,20 +82,7 @@ class Bot:
 
     def loop(self, stop):
         self.setup()
-        offset = 0
-        while not stop.is_set():
-            try:
-                updates = self.tg.updates(offset)
-            except TelegramError as e:
-                log.warning("%s", e)
-                stop.wait(5)
-                continue
-            for u in updates:
-                offset = u["update_id"] + 1
-                try:
-                    self.handle(u)
-                except Exception:
-                    log.exception("Could not handle an update")
+        self.tg.listen(self.handle, stop, self.state)
 
     def handle(self, update):
         cq, msg = update.get("callback_query"), update.get("message")
@@ -122,6 +110,23 @@ class Bot:
         extra = {"reply_markup": reply_markup} if reply_markup else {}
         self.tg.send(self.chat_id, text, html=True, **extra)
 
+    def typing(self):
+        """"typing…" while the answer gets ready. Only a courtesy: if it can't be sent, never mind."""
+        try:
+            self.tg.call("sendChatAction", {"chat_id": self.chat_id, "action": "typing"})
+        except TelegramError as e:
+            log.warning("%s", e)
+
+    def answer(self, button, text=None):
+        """Stops the spinner of a button that was pressed. False if it was pressed too long ago: while the
+        server was off or without network, for example. Telegram keeps the presses for a day."""
+        try:
+            self.tg.call("answerCallbackQuery", {"callback_query_id": button["id"], **({"text": text} if text else {})})
+        except TelegramError as e:
+            log.warning("%s", e)
+            return e.status != 400
+        return True
+
     # ── Commands and buttons ─────────────────────────────────────────────────────────────────────
 
     def on_command(self, key):
@@ -134,14 +139,18 @@ class Bot:
         elif key == "unban":
             self.send(*self.unban_list())
         else:
+            self.typing()
             self.send(*self.view(key))
 
     def on_button(self, cq):
         data = cq.get("data", "")
         refresh = data.startswith("r:")
         # Answer right away so the button stops spinning; the edit comes after.
-        self.tg.call("answerCallbackQuery", {"callback_query_id": cq["id"], **({"text": t("refreshed")} if refresh else {})})
-        if data in ("m", "x"):
+        in_time = self.answer(cq, t("refreshed") if refresh else None)
+        if data.startswith("ok:") and not in_time:
+            # "Yes, restart" was the answer to a question of hours ago.
+            text, markup = t("stale_button"), self.menu()[1]
+        elif data in ("m", "x"):
             text, markup = self.menu()
         elif data[:2] in ("v:", "r:") and data[2:] in panels.VIEWS:
             text, markup = self.view(data[2:], fresh=refresh)
@@ -225,7 +234,7 @@ class Bot:
     def chat(self, text):
         if self.gemini is None:
             return self.send(t("use_menu"))
-        self.tg.call("sendChatAction", {"chat_id": self.chat_id, "action": "typing"})
+        self.typing()
         try:
             reply = self.ask_gemini(text) or t("no_answer")
         except Exception:

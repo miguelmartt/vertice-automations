@@ -17,11 +17,16 @@ root scripts it calls through a narrow `sudo` rule.
 
 | Check | When |
 |---|---|
-| Services (systemd units) and websites (HTTP 2xx/3xx) | every 5 min |
-| Disk(s) and RAM above a threshold (80 % by default) | every hour |
-| Let's Encrypt certificates about to expire (15 days by default) | daily |
-| Today's backup on an rclone remote | daily, 06:00 |
+| Services (systemd units), Docker containers and websites (HTTP 2xx/3xx), with the reason: DNS, connection refused, no answer in time, certificate, HTTP code | every 5 min |
+| Disk(s), their inodes and RAM above a threshold (80 % by default) | every hour |
+| Certificates about to expire (15 days by default), expired, or renewed but not loaded by the web server | daily |
+| Today's backup on an rclone remote: missing, empty or less than half its usual size | daily, 06:00 |
+| The server has restarted, and how long it was off | a minute after it is back |
 | A check that cannot run (a script fails, a timeout…) | when it starts failing and when it works again |
+
+What fails is looked at again a few seconds later before alerting, so a service that is just restarting
+is not an alarm. A daily check or report that fails, or whose time went by with the server off, is not
+lost: it is tried again later.
 
 **Daily report** (09:00 by default), one message with:
 
@@ -42,10 +47,10 @@ It comes with 🔄 *Refresh* and 📋 *Menu* buttons.
 | `/report` | the full report, now |
 | `/services` | each service and website, with response times |
 | `/resources` | CPU, RAM, swap, every disk, load, uptime, OS and the processes using most memory |
-| `/security` | fail2ban (now, 24 h, total), SSH logins and failed attempts, last logins, banned IPs |
+| `/security` | fail2ban (now, 24 h, total, and each jail if you watch several), SSH logins and failed attempts, last logins, banned IPs |
 | `/backups` | today's backup and the latest ones with size and date |
 | `/ssl` | every certificate, days left and expiry date |
-| `/docker` | containers, state, CPU and memory |
+| `/docker` | containers, state (and health), CPU and memory |
 | `/updates` | pending packages, security fixes, reboot needed, how to install them |
 | `/menu` | a panel of buttons that opens each section in the same message |
 | `/restart` | restart one of the services you allow, after a confirmation |
@@ -75,7 +80,8 @@ Every message is available in English and Spanish (`LANGUAGE=en|es`).
   without arguments, `restart_service.sh` and `unban_ip.sh` with the one they check. sudo starts them
   with a clean environment and a fixed `PATH`. The service user can run those scripts and nothing else.
   Several run in parallel, so a command answers in a second or two; the updates check is slow, so it
-  is cached for 6 hours (*Refresh* forces it).
+  is cached for 6 hours (*Refresh* forces it). Each probe has a time limit of its own (3 minutes, 10 for
+  the updates), so one that hangs does not stay behind running as root.
 - The probes treat what they read as untrusted: numbers from `df`, `ps` and the like are checked before
   any arithmetic, control characters never reach the JSON, the lists in `probes.conf` are never expanded
   as file names, and SSH logins only come from what the SSH service itself logged.
@@ -88,7 +94,9 @@ Every message is available in English and Spanish (`LANGUAGE=en|es`).
 - The systemd unit adds the hardening that still lets sudo work (`PrivateTmp`, `ProtectSystem=full`,
   `UMask=0077`, memory and task limits); its comments say what is left out and why.
 - What was last reported is kept in `/var/lib/vertiguard/state.json`, so a restart doesn't repeat
-  alerts. Logs go to the journal: `journalctl -u vertiguard`.
+  alerts. So is the last button or command handled: none is ever run twice, and a "Yes, restart" pressed
+  while the server had no network does nothing when it is back. Logs go to the journal:
+  `journalctl -u vertiguard`.
 
 ---
 
@@ -120,11 +128,12 @@ them). It does not start anything yet.
    | Setting | Example | Meaning |
    |---|---|---|
    | `SERVICES` | `"nginx mariadb"` | systemd units that must be running |
-   | `URLS` | `"https://example.com"` | websites that must answer 2xx/3xx |
+   | `URLS` | `"https://example.com"` | websites that must answer 2xx/3xx; the certificate each `https://` one serves is watched too |
+   | `CONTAINERS` | `"app db"` | Docker containers that must be running, and healthy if they have a health check |
    | `RESTARTABLE` | `"nginx"` | units the bot may restart (empty = no restart buttons) |
    | `LE_LIVE` | `"/etc/letsencrypt/live"` | certificates folder |
    | `BACKUP_REMOTE` / `BACKUP_PREFIX` | `"b2:my-backups"` / `"backup-"` | rclone remote:path and file prefix before the date; empty remote = no backup check |
-   | `JAIL` | `"sshd"` | fail2ban jail |
+   | `JAIL` | `"sshd nginx-botsearch"` | fail2ban jails |
 
 2. **Secrets and options** — edit `/etc/vertiguard/vertiguard.env`:
 
@@ -135,26 +144,40 @@ them). It does not start anything yet.
    | `COMMANDS` | `off` = the bot only sends alerts and the report |
    | `SERVER_NAME` | name shown in the messages (default: the hostname) |
    | `GEMINI_API_KEY`, `GEMINI_MODEL` | empty key = commands and buttons only |
+   | `HEARTBEAT_URL` | address to request every 5 minutes, so that somebody notices if the whole server is down (see below) |
    | `WEBHOOK_PORT`, `WEBHOOK_PATH`, `WEBHOOK_TOKEN` | UptimeRobot webhook on `127.0.0.1`; empty port = off, and it stays off without a token of 16+ characters |
    | `LANGUAGE`, `TIMEZONE` | `en`/`es`; time zone for the report and the times shown |
    | `REPORT_HOUR` | hour of the daily report (0-23), or `off` |
    | `BACKUP_CHECK_HOUR`, `RESOURCE_ALERT_PCT`, `SSL_ALERT_DAYS` | backup check hour and thresholds |
 
-3. **Try a probe** as the service user, then start it:
+3. **Check it, then start it**:
 
    ```bash
-   sudo -u vertiguard sudo -n /opt/vertiguard/system.sh
+   sudo -u vertiguard python3 /opt/vertiguard/app/vertiguard.py --check
    sudo systemctl enable --now vertiguard
    journalctl -u vertiguard -f
    ```
 
-   The log shows which parts are running (`alerts, bot, uptimerobot`). Open the bot in Telegram, send
+   `--check` tries the settings, every probe, Telegram, Gemini and the webhook port, and says what is
+   wrong with each. It sends no message (the chat only shows "typing…" for a moment), so it is just as
+   safe later, with the service running. The log shows which parts are running (`alerts, bot, uptimerobot`). Open the bot in Telegram, send
    `/menu`, and type `/` to see every command.
+
+### If the whole server goes down (optional)
+
+VertiGuard runs on the server it watches, so it can't tell you that the server is off or has lost its
+network. Something outside has to, and there are two ways:
+
+- **A heartbeat.** Create a check in a service such as [healthchecks.io](https://healthchecks.io), with a
+  period of 5 minutes and a few more of grace, and put its address in `HEARTBEAT_URL`. VertiGuard requests
+  it every 5 minutes; if the requests stop, that service tells you.
+- **A monitor of your website**, such as UptimeRobot.
 
 ### UptimeRobot (optional)
 
 The simplest and safest option is not to expose anything: add an alert contact of type **Telegram** in
-UptimeRobot itself and leave `WEBHOOK_PORT` empty. If you want its alerts to come through VertiGuard:
+UptimeRobot itself and leave `WEBHOOK_PORT` empty. If you want its alerts to come through VertiGuard
+(in December 2026, UptimeRobot only offers webhooks on its Team and Scale plans):
 
 1. In `vertiguard.env`, set `WEBHOOK_PORT` (e.g. `5678`), a hard-to-guess `WEBHOOK_PATH` and a
    `WEBHOOK_TOKEN` (make one with `openssl rand -hex 32`). Without the token the webhook does not start,
@@ -181,7 +204,9 @@ UptimeRobot itself and leave `WEBHOOK_PORT` empty. If you want its alerts to com
 
    ```json
    {"token": "YOUR_WEBHOOK_TOKEN", "monitorFriendlyName": "*monitorFriendlyName*", "monitorURL": "*monitorURL*",
-    "alertType": "*alertType*", "alertDetails": "*alertDetails*", "alertDateTime": "*alertDateTime*"}
+    "alertType": "*alertType*", "alertDetails": "*alertDetails*", "alertDateTime": "*alertDateTime*",
+    "alertDuration": "*alertDuration*", "sslExpiryDaysLeft": "*sslExpiryDaysLeft*",
+    "sslExpiryDate": "*sslExpiryDate*", "domainExpireDate": "*domainExpireDate*"}
    ```
 
    The token also works as `?token=` in the URL or in an `X-Webhook-Token` header, but in the body it
@@ -189,7 +214,8 @@ UptimeRobot itself and leave `WEBHOOK_PORT` empty. If you want its alerts to com
 
 A request without the right token gets a 404, like any other path or a `GET`, and nothing is sent.
 Bodies over 64 KiB are refused, and at most 20 alerts a minute reach Telegram: the rest are counted
-and summed up in one message when that minute is over.
+and summed up in one message when that minute is over. UptimeRobot delivers each alert only once, so if
+Telegram can't be reached at that moment VertiGuard keeps it and tries again for almost two hours.
 
 ---
 
@@ -198,6 +224,9 @@ and summed up in one message when that minute is over.
 ```bash
 cd vertice-automations && git pull && sudo bash templates/vertiguard/install.sh   # keeps your settings
 ```
+
+The installer restarts the service, makes sure it stays up and lists the settings of the new version that
+your files don't have. All of them are optional.
 
 From the first Python release (two bots): `ALERTS_BOT_TOKEN` is still read as `BOT_TOKEN`, and
 `DEVOPS_BOT_TOKEN` is no longer used: commands now live in the same bot as the alerts.

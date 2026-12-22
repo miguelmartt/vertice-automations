@@ -26,6 +26,7 @@ class Probes:
                 capture_output=True, text=True, errors="replace", timeout=timeout,
             )
         except subprocess.TimeoutExpired:
+            # Rare: the probes stop on their own a bit earlier (see lib/common.sh).
             raise ProbeError(f"{name} took more than {timeout} s") from None
         out = r.stdout.strip()
         if not out:
