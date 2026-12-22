@@ -4,6 +4,7 @@ The numbers come from the Plausible Stats API (Cloud or self-hosted) or, with
 ANALYTICS_PROVIDER=umami, from the Umami API. The service sends it on schedule; to try it by hand:
 
   python3 report.py [--client acme] [--dry-run] [--config /etc/agency-toolkit/agency-toolkit.env]
+  python3 report.py --until 2027-01-03 --to ana@example.com    sends one from before again, only to that address
 
 --client acme is the report of reports/acme.env, next to the config file; without it, the one of the config
 file itself. --dry-run prints the HTML to stdout instead of emailing it.
@@ -19,7 +20,7 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 
 import config
 import files
@@ -345,7 +346,7 @@ def send(settings, now, state=None):
     """Sends it now, to everybody."""
     refused = deliver(settings, now, state, mailer.recipients(settings, "REPORT_TO"))
     if refused:
-        raise ReportError(not_to(refused))
+        raise ReportError("sent, but not to " + mailer.reasons(refused))
 
 
 def deliver(settings, now, state, to, reference=None):
@@ -356,36 +357,35 @@ def deliver(settings, now, state, to, reference=None):
 def send_scheduled(settings, name, when, state, tell):
     """The report of a week, `when` being the time it had to go out, even if it is late. It can be tried again
     as many times as needed: an address that already has it, or that may have it, does not get it twice.
-    tell(to) says that nobody knows whether it arrived."""
-    reports = dict(state.get("reports") or {})
+    tell(to, until) says that nobody knows whether the report up to that day arrived."""
     until = period(when.date(), settings.get_int("REPORT_DAYS", 7))[1].isoformat()
-    sent = reports.get(name) or {}
+    sent = (state.get("reports") or {}).get(name) or {}
     done = sent["to"] if sent.get("until") == until else []
-    pending = [address for address in mailer.recipients(settings, "REPORT_TO") if address.addr_spec not in done]
-    if not pending:
-        return
-    refused, lost = {}, None
-    try:
-        refused = deliver(settings, when, state, pending, f"report {name} {until}")
-    except mailer.MailError as e:
-        if not e.maybe:
-            raise
-        lost = e
-    done = [*done, *(address.addr_spec for address in pending if address.addr_spec not in refused)]
-    reports[name] = {"until": until, "to": done}
-    try:
-        state.set("reports", reports)
-    except OSError as e:
-        log.error("Could not save who has the report: %s", e)  # it is remembered until a restart
-    if lost:
-        log.warning("The report may not have arrived: %s", lost)
-        tell(mailer.listed(pending))
+    doubts = dict(sent.get("doubts", {}))  # {the last day of a report: who may not have it}, until it is told
+
+    def save():
+        try:
+            state.set("reports", {**(state.get("reports") or {}), name: {"until": until, "to": done, "doubts": doubts}})
+        except OSError as e:
+            log.error("Could not save who has the report: %s", e)  # it is remembered until a restart
+
+    pending, refused = [a for a in mailer.recipients(settings, "REPORT_TO") if a.addr_spec not in done], {}
+    if pending:
+        try:
+            refused = deliver(settings, when, state, pending, f"report {name} {until}")
+        except mailer.MailError as e:
+            if not e.maybe:
+                raise
+            log.warning("The report may not have arrived: %s", e)
+            doubts[until] = mailer.listed(pending)
+        done = [*done, *(address.addr_spec for address in pending if address.addr_spec not in refused)]
+        save()
+    for day, to in list(doubts.items()):
+        tell(to, day)
+        del doubts[day]
+        save()
     if refused:
-        raise ReportError(not_to(refused))
-
-
-def not_to(refused):
-    return "sent, but not to " + "; ".join(f"{address} ({why})" for address, why in refused.items())
+        raise ReportError("sent, but not to " + mailer.reasons(refused))
 
 
 def main(argv=None):
@@ -393,6 +393,9 @@ def main(argv=None):
     parser.add_argument("--client", metavar="NAME", help="the report of reports/NAME.env, next to the config file")
     parser.add_argument("--config", default=files.DEFAULT_CONFIG, help=f"config file (default {files.DEFAULT_CONFIG})")
     parser.add_argument("--dry-run", action="store_true", help="print the HTML instead of emailing it")
+    parser.add_argument("--to", metavar="ADDRESS", help="send it to this address, instead of REPORT_TO")
+    parser.add_argument("--until", type=date.fromisoformat, metavar="YYYY-MM-DD",
+                        help="the last day of the report, instead of yesterday")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     try:
@@ -402,6 +405,8 @@ def main(argv=None):
             if args.client not in others:
                 raise config.ConfigError(f"There is no {files.beside(settings, 'reports', args.client + '.env')}")
             settings = others[args.client]
+        if args.to:
+            settings["REPORT_TO"] = args.to
         missing = missing_settings(settings)
         if args.dry_run:  # Nothing is emailed: no recipients or SMTP needed.
             missing = [key for key in missing if key != "REPORT_TO"]
@@ -410,6 +415,8 @@ def main(argv=None):
         if missing:
             raise config.ConfigError(f"The report is off: set {', '.join(missing)} in the config file")
         now, state = datetime.now(settings.get_zone()), None
+        if args.until:
+            now = datetime.combine(args.until + timedelta(days=1), time(), tzinfo=now.tzinfo)
         path = os.path.join(files.state_dir(), "state.json")
         if os.access(path, os.R_OK):
             state = State(path)

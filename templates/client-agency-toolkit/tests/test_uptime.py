@@ -72,7 +72,7 @@ class Pages(http.server.BaseHTTPRequestHandler):
         self.send_response(int(path) if path.isdigit() else 200)
         if path in ("302", "308"):
             self.send_header("Location", "/302" if path == "302" else "/hours")
-        charset = "" if path == "meta" else "; charset=" + ("no-such" if path == "charset" else "iso-8859-1")
+        charset = "" if path.startswith("meta") else "; charset=" + ("no-such" if path == "charset" else "iso-8859-1")
         self.send_header("Content-Type", "text/html" + charset)
         self.end_headers()
         page = "<p>Horario\n de apertura &amp; caf\xe9</p>".encode("latin-1")
@@ -80,6 +80,8 @@ class Pages(http.server.BaseHTTPRequestHandler):
             self.wfile.write(page)
         elif path == "meta":
             self.wfile.write(b'<meta http-equiv="Content-Type" content="text/html; charset=ISO-8859-1">' + page)
+        elif path == "meta-utf-16":
+            self.wfile.write(b'<META charset="UTF-16">' + page.decode("latin-1").encode())
         elif path == "gzip":
             self.wfile.write(gzip.compress(page))
         elif path == "drops":
@@ -120,7 +122,8 @@ class CheckTest(unittest.TestCase):
         self.assertEqual(self.check("200", "Horario"), Result(DOWN, 200, "text missing"))
         for path in ("gzip", "charset", "año"):  # compressed without asking, a charset that does not exist, and accents
             self.assertEqual(self.check(path, "Horario de apertura"), Result(UP, 200, None), path)
-        self.assertEqual(self.check("meta", "café"), Result(UP, 200, None))  # it says its charset in the page itself
+        for path in ("meta", "meta-utf-16"):  # it says its charset in the page itself, and the second one is wrong
+            self.assertEqual(self.check(path, "café"), Result(UP, 200, None), path)
 
     def test_a_page_that_wants_cookies(self):
         self.assertEqual([self.check("cookie") for _ in range(2)], [Result(UP, 200, None)] * 2)

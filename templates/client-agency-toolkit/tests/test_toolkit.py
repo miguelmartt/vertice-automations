@@ -158,12 +158,13 @@ class BuildTest(Installed):
                 self.assertLogs("report", "WARNING"):
             jobs["report"][1]()
             jobs["report:acme inc"][1]()
+        until = str((jobs["report"][0].last(datetime.now()) - timedelta(days=1)).date())  # the last Sunday
         self.assertEqual(self.telegram.sent, [
-            f"❓ The {job} may not have reached {to}: the mail server stopped answering halfway. To send it again:\n"
-            + files.command("report.py", *args) for job, to, args in (
+            f"❓ The {job} may not have reached {to}: the mail server stopped answering halfway. If it did not, send it "
+            "again:\n" + files.command("report.py", *args, "--until", until, "--to", to) for job, to, args in (
                 ("weekly report", "client@example.com", []),
                 ("weekly report of acme inc", "acme@example.com", ["--client", "acme inc"]))])
-        self.assertTrue(self.telegram.sent[1].endswith(" --client 'acme inc'"))
+        self.assertIn(" --client 'acme inc' --until 20", self.telegram.sent[1])
 
     def test_a_wrong_report_says_which_one(self):
         for changes, reason in ((dict(REPORT_TO="a@example.com"), "reports/acme.env: set PLAUSIBLE_SITE_ID"),

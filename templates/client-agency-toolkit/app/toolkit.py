@@ -164,8 +164,8 @@ def build(cfg, store, tg=None, wait=time.sleep):
     for name, settings, when in s.reports:
         job = "report" + (name and ":" + name)
 
-        def maybe(to, job=job, name=name):
-            command = files.command("report.py", *(["--client", name] if name else []))
+        def maybe(to, until, job=job, name=name):
+            command = files.command("report.py", *(["--client", name] if name else []), "--until", until, "--to", to)
             tell(texts["report_maybe"].format(job=s.job(job), to=to, command=command))
 
         # The report is about the days before its time, even if it could only be sent later.

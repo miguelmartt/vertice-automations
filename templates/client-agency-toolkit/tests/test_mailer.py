@@ -29,18 +29,33 @@ class AddressesTest(unittest.TestCase):
             'Juan "Rubio" Gil <juan@example.com>': [('Juan "Rubio" Gil', "juan@example.com")],
             "ana@example.com <ana@example.com>": [("ana@example.com", "ana@example.com")],
             "hola@peluquería.example": [("", "hola@xn--peluquera-n5a.example")],
+            "ana@example.com (Ana López), luis@example.com": [("Ana López", "ana@example.com"), ("", "luis@example.com")],
+            '"ana@example.com, luis@example.com"': [("", "ana@example.com"), ("", "luis@example.com")],
+            '"Your Company, S.L. <billing@example.com>"': [("Your Company, S.L.", "billing@example.com")],
+            "'ana@example.com'": [("", "ana@example.com")],
+            "Co 2.0, S.L. <me@example.com>": [("Co 2.0, S.L.", "me@example.com")],
+            '"Site.com, Inc." <me@example.com>': [("Site.com, Inc.", "me@example.com")],
         }.items():
             found = [(address.display_name, address.addr_spec) for address in mailer.addresses(text)]
             self.assertEqual(found, expected, text)
 
     def test_what_is_not_an_address(self):
         for text in ("ana", "Your Company", "Ana <ana>", "ana@example.com luis@example.com", "a@b@example.com",
-                     "ana@example.com Luis <luis@example.com>", "luis@example.com, ana", "ana@ñ..example"):
+                     "ana@example.com Luis <luis@example.com>", "luis@example.com, ana", "ana@ñ..example",
+                     "luis.example.com, Ana <ana@example.com>", "mailto:ana@example.com", "['ana@example.com']"):
             with self.assertRaises(ValueError, msg=text):
                 mailer.addresses(text)
         with self.assertRaises(ConfigError) as raised:
             mailer.recipients(Config(REPORT_TO="ana@example.com, luis"), "REPORT_TO")
         self.assertEqual(str(raised.exception), "REPORT_TO: 'luis' is not an email address")
+
+    def test_a_mailbox_of_the_mail_server_itself(self):
+        """Only without security: with a server on the internet, a name on its own is an address that is not finished."""
+        found = mailer.recipients(Config(REPORT_TO="root", SMTP_SECURITY="none"), "REPORT_TO")
+        self.assertEqual(mailer.listed(found), "root")
+        for wrong in (Config(REPORT_TO="root"), Config(REPORT_TO="ana, root", SMTP_SECURITY="none")):
+            with self.assertRaises(ConfigError):
+                mailer.recipients(wrong, "REPORT_TO")
 
     def test_the_sender_is_only_one(self):
         self.assertEqual(mailer.sender(Config(SMTP_FROM="Co, S.L. <me@example.com>")).addr_spec, "me@example.com")
@@ -89,6 +104,14 @@ class MailerTest(unittest.TestCase):
         self.assertEqual((sender.display_name, sender.addr_spec), ("Peluquería Ana, S.L.", "reports@example.com"))
         self.assertEqual([address.display_name for address in to], ["Ana López", ""])
 
+    def test_to_and_from_a_mailbox_of_the_server(self):
+        server = self.server()
+        self.settings["SMTP_FROM"] = "agency"
+        self.assertEqual(self.send(mailer.recipients(Config(self.settings, REPORT_TO="root"), "REPORT_TO")), {})
+        ((sender, to, text),) = server.received
+        self.assertEqual((sender, to), ("agency", ["root"]))
+        self.assertTrue(email.message_from_bytes(text)["Message-ID"].endswith("@localhost>"))
+
     def test_a_copy_that_the_client_does_not_see(self):
         server = self.server()
         self.assertEqual(self.send(copy_to=mailer.addresses("me@example.com, you@example.com")), {})
@@ -108,8 +131,8 @@ class MailerTest(unittest.TestCase):
         for answer, why in (("550 No such user", "550 No such user"), (None, "Connection unexpectedly closed")):
             server = self.server(**{"rcpt_to:<me@": answer})
             refused = self.send(copy_to=mailer.addresses("me@example.com"))
-            self.assertEqual(list(refused), ["me@example.com"])
-            self.assertIn(why, refused["me@example.com"])
+            self.assertEqual(refused, {"me@example.com": why})
+            self.assertEqual(mailer.reasons(refused), f"me@example.com ({why})")
             self.assertEqual(len(server.received), 1)
 
     def test_a_reference_makes_the_message_id(self):
@@ -130,6 +153,16 @@ class MailerTest(unittest.TestCase):
         self.assertEqual(self.send(mailer.addresses("bad@example.com, client@example.com")),
                          {"bad@example.com": "550 No such user"})
         self.assertEqual(server.received[0][1], ["client@example.com"])
+
+    def test_the_server_hangs_up_at_one_of_the_addresses(self):
+        """Then nobody has it: neither that one, nor the ones before and after."""
+        for first in ("bad@example.com, client@example.com", "client@example.com, bad@example.com, c@example.com"):
+            server = self.server(**{"rcpt_to:<bad@": "421 Too busy"})
+            with self.assertRaises(mailer.MailError) as raised:
+                self.send(mailer.addresses(first))
+            self.assertIn("client@example.com: 421 Too busy", str(raised.exception))
+            self.assertFalse(raised.exception.maybe)
+            self.assertEqual(server.received, [])
 
     def test_every_address_is_refused(self):
         server = self.server(rcpt="550 No such user")

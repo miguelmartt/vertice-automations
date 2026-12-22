@@ -90,7 +90,23 @@ class CommandTest(unittest.TestCase):
         with self.assertRaises(InvoiceError) as raised:
             self.run_invoice()
         self.assertEqual(str(raised.exception), "client_email: 'Ana López' is not an email address")
+        self.change(client_email=["ana@example.com", "luis@example.com"])
+        with self.assertRaises(InvoiceError) as raised:
+            self.run_invoice()
+        self.assertEqual(str(raised.exception), "client_email must be a text")
         self.assertIsNone(self.kept("2026-002"))
+
+    def test_one_of_the_addresses_is_refused(self):
+        self.server(**{"rcpt TO:<luis": "550 No such user"})
+        self.change(client_email="ana@example.com, luis@example.com")
+        with self.assertLogs("invoice", "INFO") as logs:
+            self.run_invoice()
+        self.assertEqual(logs.output, ["WARNING:invoice:The invoice 2026-001 did not go out to luis@example.com (550 No "
+                                       "such user)", "INFO:invoice:Invoice 2026-001 sent to ana@example.com: €786.50"])
+        self.assertIn("(not to luis@example.com)\n", self.main("--list")[1])
+        self.server()
+        invoice.again("2026-001", self.settings)
+        self.assertNotIn("(not to", self.main("--list")[1])
 
     def test_a_copy_is_kept(self):
         self.run_invoice()
@@ -172,6 +188,26 @@ class CommandTest(unittest.TestCase):
         self.change(notes="")
         self.run_invoice()
         self.assertEqual([msg["Subject"][-3:] for _, msg in self.emails()], ["002", "001", "003"])
+
+    def test_one_in_doubt_does_not_stop_the_next_ones(self):
+        self.server(**{".": None})
+        with self.assertRaises(mailer.MailError):
+            self.run_invoice()
+        self.server()
+        self.change(invoice_number="2026-002", date="2026-11-30")  # the same work, the month after
+        self.run_invoice()
+        self.change(invoice_number="{year}-{n:03}", date="2026-12-30")
+        self.run_invoice()
+        self.assertEqual([msg["Subject"][-3:] for _, msg in self.emails()], ["002", "003"])
+        self.change(date="2026-10-30")
+        with self.assertRaises(InvoiceError) as raised:
+            self.run_invoice()
+        self.assertTrue(str(raised.exception).endswith("--again 2026-001"))
+        self.change(date="")  # who knows
+        with self.assertRaises(InvoiceError) as raised:
+            self.run_invoice()
+        self.assertTrue(str(raised.exception).endswith("--again 2026-001. If this is another one, give it a date in the "
+                                                       "JSON"))
 
     def test_the_service_and_the_command_at_the_same_time(self):
         """The service was making this very invoice while the command looked whether there was one."""

@@ -35,8 +35,8 @@ TEXTS = {
         "job_report": "weekly report",
         "job_report_of": "weekly report of {name}",
         "job_recurring": "recurring invoices job",
-        "report_maybe": "❓ The {job} may not have reached {to}: the mail server stopped answering halfway. To send it "
-                        "again:\n{command}",
+        "report_maybe": "❓ The {job} may not have reached {to}: the mail server stopped answering halfway. If it did "
+                        "not, send it again:\n{command}",
         # Weekly analytics report (email).
         "report_subject": "Weekly report — {site}",
         "report_title": "Weekly report · {site}",
@@ -77,10 +77,12 @@ TEXTS = {
         "invoice_sent": "🧾 Invoice {number} sent to {client} ({to}): {total}",
         "invoice_maybe": "❓ Invoice {number} may not have reached {client} ({to}): the mail server stopped "
                          "answering halfway. Ask them and, if it did not, send it again:\n{command}",
+        "invoice_refused": "⚠️ Invoice {number} for {client} did not go out to {refused}. To send it there, or to another "
+                           "address:\n{command}",
         "invoice_missed": "⚠️ {name}: the invoice of {date} was not sent in {days} days, and now I won't send it on "
                           "my own. If you have not sent it, do it with:\n{command}",
-        "invoice_unknown": "❓ {name}: I can't tell whether the invoices of {dates} went out, because they are from "
-                           "before I first saw this file. If one did not, send it with its date:\n{command}",
+        "invoice_unknown": "❓ {name}: I can't tell whether the invoices of {dates} went out, because I did not have "
+                           "this file then. If one did not, send it with its date:\n{command}",
         "invoice_other": "❓ {name}: {client} already has an invoice for {date}, {number}, from a file that is no "
                          "longer here. If this is another one, send it with:\n{command}",
         # Formats.
@@ -121,7 +123,7 @@ TEXTS = {
         "job_report_of": "informe semanal de {name}",
         "job_recurring": "envío de facturas recurrentes",
         "report_maybe": "❓ Puede que el {job} no haya llegado a {to}: el servidor de correo dejó de contestar a "
-                        "medias. Para mandarlo otra vez:\n{command}",
+                        "medias. Si no ha llegado, mándalo otra vez:\n{command}",
         "report_subject": "Informe semanal — {site}",
         "report_title": "Informe semanal · {site}",
         "report_period": "Periodo: del {start} al {end}",
@@ -160,10 +162,12 @@ TEXTS = {
         "invoice_maybe": "❓ Puede que la factura {number} no le haya llegado a {client} ({to}): el servidor de "
                          "correo dejó de contestar a medias. Pregúntale y, si no la tiene, mándala otra vez:\n"
                          "{command}",
+        "invoice_refused": "⚠️ La factura {number} de {client} no ha salido para {refused}. Para mandarla ahí, o a otra "
+                           "dirección:\n{command}",
         "invoice_missed": "⚠️ {name}: la factura del {date} no se ha podido mandar en {days} días, y ya no la mando "
                           "por mi cuenta. Si no la has mandado tú, hazlo con:\n{command}",
-        "invoice_unknown": "❓ {name}: no sé si salieron las facturas de {dates}, porque son de antes de que yo viera "
-                           "este fichero por primera vez. Si falta alguna, mándala con su fecha:\n{command}",
+        "invoice_unknown": "❓ {name}: no sé si salieron las facturas de {dates}, porque entonces yo no tenía este "
+                           "fichero. Si falta alguna, mándala con su fecha:\n{command}",
         "invoice_other": "❓ {name}: {client} ya tiene una factura del {date}, la {number}, de un fichero que ya no "
                          "está. Si esta es otra, mándala con:\n{command}",
         "months": ("enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre",

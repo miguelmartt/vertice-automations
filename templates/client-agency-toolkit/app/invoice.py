@@ -40,7 +40,7 @@ def run(path, settings, dry_run=False, due=None):
 
     need(billing.missing_settings(settings) + mailer.missing_settings(settings))
     record = billing.issue(data, settings, open_issued(settings), today, about, key)
-    log.info("Invoice %s sent to %s: %s", record["number"], record["to"], record["total"])
+    log.info("Invoice %s sent to %s: %s", record["number"], billing.reached(record), record["total"])
 
 
 def which_date(data, due, dry_run, today):
@@ -87,18 +87,19 @@ def again(number, settings, to=None):
         record = issued.get(number)
         if record is None:
             raise InvoiceError(f"there is no copy of the invoice {number}: --list shows the ones there are")
-        billing.send(settings, {**record, "to": to or record["to"]}, issued.pdf(number),
-                     billing.language(settings, record["data"]))
+        sent = {**record, "to": to or record["to"]}
+        billing.send(settings, sent, issued.pdf(number), billing.language(settings, record["data"]))
         if not to:  # whether the client has it does not change because somebody else gets it
-            record.update(status=SENT, sent=datetime.now().astimezone().isoformat(timespec="seconds"))
-            issued.keep(record)
-    log.info("Invoice %s sent again to %s", number, to or record["to"])
+            issued.keep(sent)
+    log.info("Invoice %s sent again to %s", number, billing.reached(sent))
 
 
 def show_all(settings):
     records = open_issued(settings).all()
     for record in records:
         note = "" if record["status"] == SENT else "  (may not have arrived)"
+        if record.get("refused"):
+            note = f"  (not to {', '.join(record['refused'])})"
         print(f"{record['date']}  {record['number']:<16} {record['total']:>14}  "
               f"{record['client']} <{record['to']}>{note}")
     print(f"{len(records)} invoice(s)")
