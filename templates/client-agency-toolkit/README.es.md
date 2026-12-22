@@ -409,8 +409,8 @@ Sustituye a los tres workflows de n8n (A12, A13 y A14), que siguen en la etiquet
 ## Estado
 
 Portado desde la versión de n8n el 2026-10-30. Cubierto por tests unitarios, e instalado y usado en
-AlmaLinux 9 y Debian 12 con sustitutos de Telegram, las webs, Plausible, Gotenberg y el servidor de
-correo; todavía no se ha probado contra cuentas reales de Plausible, Umami, Gotenberg ni SMTP.
+AlmaLinux 9, Debian 12 y Ubuntu 26.04 con sustitutos de Telegram, las webs, Plausible, Gotenberg y el
+servidor de correo; todavía no se ha probado contra cuentas reales de Plausible, Umami, Gotenberg ni SMTP.
 
 ## Seguridad
 

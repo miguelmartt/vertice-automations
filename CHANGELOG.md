@@ -101,6 +101,7 @@ and run its `install.sh` again. In a clone from before 1.0.0 `git pull` stops be
 - **Security**: no link previews. Telegram opens the first link of a message to make its preview, so an email
   that fooled Gemini could have sent out what the others say, without you opening anything.
 - **Security**: the addresses of the feeds, which may have a key in them, do not go to the log.
+- **Security**: a feed can't use entities of its own: a few lines of them could take up all the memory.
 
 ### `client-agency-toolkit`
 - **New: availability.** The history of each site for the last 92 days, with its outages: a weekly summary
@@ -133,6 +134,7 @@ and run its `install.sh` again. In a clone from before 1.0.0 `git pull` stops be
 - `tools/sync_shared.py` copies the shared modules to every template.
 - CI also runs the four installers, Python 3.14, and checks that both languages of each README say the
   same. The actions are pinned to a commit, and Dependabot tells when there is a new version.
+- `.gitignore` leaves out the copies of the files with keys too, like `vertiguard.env.bak`.
 
 ## [1.0.0] - 2026-10-31
 

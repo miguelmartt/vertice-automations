@@ -10,8 +10,8 @@ Python 3.9+ standard library only, run by systemd, no open ports (the bot uses l
 > 🇪🇸 [Versión en español](README.es.md)
 
 **Status:** ported from the n8n version on 2026-10-30. Covered by unit tests, and installed and used on
-AlmaLinux 9 and Debian 12 with stand-ins for Telegram, Google and Gemini; not yet run against real
-Google accounts. The old n8n workflows are kept in the
+AlmaLinux 9, Debian 12 and Ubuntu 26.04 with stand-ins for Telegram, Google and Gemini; not yet run
+against real Google accounts. The old n8n workflows are kept in the
 [`n8n-final`](https://github.com/miguelmartt/vertice-automations/tree/n8n-final) tag.
 
 ---

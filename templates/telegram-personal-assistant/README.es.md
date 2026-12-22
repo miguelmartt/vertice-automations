@@ -11,8 +11,8 @@ Solo librería estándar de Python 3.9+, lo arranca systemd y no abre puertos (e
 > 🇬🇧 [English version](README.md)
 
 **Estado:** portado de la versión de n8n el 2026-10-30. Cubierto por tests unitarios, e instalado y usado
-en AlmaLinux 9 y Debian 12 con dobles de Telegram, Google y Gemini; todavía no se ha probado contra
-cuentas reales de Google. Los workflows de n8n siguen en la etiqueta
+en AlmaLinux 9, Debian 12 y Ubuntu 26.04 con dobles de Telegram, Google y Gemini; todavía no se ha
+probado contra cuentas reales de Google. Los workflows de n8n siguen en la etiqueta
 [`n8n-final`](https://github.com/miguelmartt/vertice-automations/tree/n8n-final).
 
 ---
