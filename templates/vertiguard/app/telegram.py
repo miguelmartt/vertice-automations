@@ -127,6 +127,14 @@ class Telegram:
         With a State, its place is written down before handling an update, not after. If the update is what
         stops the service (restarting it from the chat, say), it must not do it again on every start.
         """
+        def keep(place):
+            if state is not None:
+                try:
+                    state.set("telegram_offset", place)
+                except OSError as e:
+                    log.error("Could not save the place in the updates: %s", e)  # a full disk: go on
+            return place
+
         offset, wait = (state.get("telegram_offset", 0) if state is not None else 0), POLL_WAIT
         while not stop.is_set():
             try:
@@ -137,17 +145,12 @@ class Telegram:
                 wait = min(wait * 2, MAX_WAIT)
                 continue
             wait = POLL_WAIT
-            if not updates:
-                # Nothing is pending, so there is no place to keep. After a week without updates Telegram
-                # starts at a random number, and one below the old place would never be seen.
-                offset = 0
+            if not updates and offset:
+                # Nothing is pending, so there is no place to keep. After a week without updates Telegram starts at
+                # a random number, and asking from the old place would throw away the ones below it.
+                offset = keep(0)
             for update in updates:
-                offset = update["update_id"] + 1
-                if state is not None:
-                    try:
-                        state.set("telegram_offset", offset)
-                    except OSError as e:
-                        log.error("Could not save the place in the updates: %s", e)  # a full disk: go on
+                offset = keep(update["update_id"] + 1)
                 try:
                     handle(update)
                 except Exception:

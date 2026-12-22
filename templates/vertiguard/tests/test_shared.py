@@ -265,6 +265,66 @@ class SchedulerTest(unittest.TestCase):
         self.play(self.restart(path, runs, when=five, **tell), datetime(2026, 10, 27, 12, 0, tzinfo=TZ), minutes=11)
         self.assertEqual(events, ["fail", "ok"])
 
+    def test_another_part_of_a_job_that_starts_failing_is_told(self):
+        class Trouble(RuntimeError):
+            def __init__(self, *parts):
+                super().__init__(" and ".join(parts))
+                self.parts = parts
+
+        path, events = os.path.join(tempfile.mkdtemp(), "state.json"), []
+
+        def run(*parts):
+            def job():
+                if parts:
+                    raise Trouble(*parts)
+
+            s = scheduler.Scheduler(TZ, on_failure=lambda name, e: events.append(str(e)),
+                                    on_recovery=lambda name: events.append("ok"), state=State(path))
+            s.run("job", job)
+
+        with self.assertLogs("scheduler", level="ERROR"):
+            for parts in (["a"], ["a"], ["a", "b"], ["a", "b"], ["b"], ["a", "b"], []):
+                run(*parts)
+        # "a" was working again for one turn, so it is new the second time.
+        self.assertEqual(events, ["a", "a and b", "a and b", "ok"])
+
+    def test_another_day_or_hour_in_the_settings_is_not_a_missed_time(self):
+        path, runs = os.path.join(tempfile.mkdtemp(), "state.json"), []
+        monday, daily = scheduler.daily_at(9, weekday=0), scheduler.daily_at(9)
+        self.play(self.restart(path, runs, when=monday), datetime(2026, 10, 25, 12, 0, tzinfo=TZ), days=1)
+        self.assertEqual(runs, ["Mon 09:00"])
+        # On Thursday it is changed to Wednesdays: the next one is in six days, not right now.
+        wednesday = scheduler.daily_at(9, weekday=2)
+        self.play(self.restart(path, runs, when=wednesday), datetime(2026, 10, 29, 12, 0, tzinfo=TZ), days=7)
+        self.assertEqual(runs, ["Mon 09:00", "Wed 09:00"])
+
+        path, runs = os.path.join(tempfile.mkdtemp(), "state.json"), []
+        self.play(self.restart(path, runs, when=daily), datetime(2026, 10, 27, 8, 0, tzinfo=TZ), hours=2)
+        noon = scheduler.daily_at(12)
+        self.play(self.restart(path, runs, when=noon), datetime(2026, 10, 27, 13, 0, tzinfo=TZ), days=1)
+        self.assertEqual(runs, ["Tue 09:00", "Wed 12:00"])
+
+    def test_a_clock_that_is_set_back(self):
+        class Fast(Clock):
+            """An hour fast until it says 10:30."""
+            fixed = False
+
+            def wait(self, seconds):
+                super().wait(seconds)
+                if not self.fixed and self.now >= start.timestamp() + 1800:
+                    self.fixed, self.now = True, self.now - 3600
+
+        often, daily, start = [], [], datetime(2026, 10, 27, 10, 0, tzinfo=TZ)
+        s = scheduler.Scheduler(TZ)
+        s.add("often", scheduler.every(600), self.job(often))
+        s.add("daily", scheduler.daily_at(10, 5), self.job(daily))
+        clock = Fast(start, minutes=55)
+        with mock.patch("scheduler.time.time", clock.time):
+            s.loop(clock)
+        self.assertEqual(often, ["Tue " + at for at in ("10:10", "10:20", "09:40", "09:50", "10:00", "10:10", "10:20",
+                                                        "10:30", "10:40", "10:50")])
+        self.assertEqual(daily, ["Tue 10:05"])
+
     def test_a_message_that_could_not_be_sent_is_tried_again(self):
         events, reachable = [], []
 
@@ -433,6 +493,7 @@ class TelegramTest(unittest.TestCase):
         # Written down before handling each one; after an empty answer, any number will do.
         self.assertEqual(seen, [(7, 8), (8, 9), (9, 10), (3, 4)])
         self.assertEqual(offsets, [7, 9, 10, 0, 4])
+        self.assertEqual(store, {"telegram_offset": 0})  # so it is after a restart too
 
     def test_listening_waits_longer_each_time_telegram_fails(self):
         def error(wait=None):
