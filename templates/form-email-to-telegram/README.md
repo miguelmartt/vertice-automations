@@ -117,7 +117,8 @@ counts: any further down came with the email, and the sender could have written 
   which anyone can fake.
 - Some servers add no such line to an email without a signature, and then the first one could be the
   sender's own. To close that gap, put in `DKIM_CHECKED_BY` the name your server starts the line with, which
-  `--check` shows: `mx.example.net`, or `example.net` if your provider has several (`mx1.example.net`…).
+  `--check` shows: `mx.example.net`. If your provider has several and it changes from one email to another,
+  start with a dot what they have in common: `.example.net`.
 
 Emails that fail the check stay unread in the mailbox, and the bot says how many were left out.
 
