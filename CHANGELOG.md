@@ -1,13 +1,117 @@
 # Changelog
 
 All notable changes to **vertice-automations** are documented here.
-Format loosely based on [Keep a Changelog](https://keepachangelog.com/). Dates are ISO (YYYY-MM-DD).
+Format loosely based on [Keep a Changelog](https://keepachangelog.com/). Since 1.1.0 each entry has its
+[version](https://semver.org/) and its date (YYYY-MM-DD); the ones before 1.0.0 only have a date.
 
 > 🇪🇸 Registro de cambios del repo. Cada entrada resume qué se añadió o cambió.
 
 ## [Unreleased]
 
 - Nothing pending right now.
+
+## [1.1.0] - 2026-12-22
+
+Every template can be tried before it starts, gets over restarts and network problems without losing or
+repeating anything, and says in plain words what is wrong. The agency toolkit keeps the history of each
+site and sends recurring invoices.
+
+Your settings files work as they are: every new setting is optional. To update each template, `git pull`
+and run its `install.sh` again.
+
+### All the templates
+- **New: `--check`** tries the settings and every connection (Telegram, the mailbox, Google, Gemini, the
+  sites, SMTP...), and says what is wrong with each one. It sends and changes nothing, so it is just as
+  safe before the first start as with the service running. Also new: `--version`.
+- **Changed**: a wrong setting stops the service with the reason in its log. It used to start again every
+  10 seconds, for ever.
+- **Changed**: the installers say which settings a new version brings, and if the service does not come
+  back up after an update, they fail and show its log.
+- **Changed**: a daily job that fails is tried again after 5 minutes, 15 minutes, 1 hour and 3 hours, and
+  one whose time went by with the service stopped runs when it is back (`form-email-to-telegram` has no
+  daily jobs).
+- **Fixed**: the night the clocks went back, an hourly job ran every 10 seconds for an hour.
+- **Fixed**: an answer from Telegram that was cut halfway took the whole service down until systemd
+  started it again. Network problems and errors of Telegram or Gemini that pass are tried again.
+- **Fixed**: long messages are cut between lines and not in the middle of one, and what the service
+  remembers is written to the disk for real, so a power cut does not lose it.
+
+### `vertiguard`
+- **New alerts**: the server has restarted (and how long it was off), Docker containers (`CONTAINERS` in
+  `probes.conf`), disks without inodes, a backup that is empty or less than half its usual size, and a
+  certificate that has expired, or that was renewed but the web server has not loaded.
+- **New**: the alerts say why (DNS, connection refused, no answer, certificate, HTTP code), and when
+  something recovers, how long it lasted.
+- **New**: `HEARTBEAT_URL`, for a service outside to tell you if the whole server goes down, and several
+  fail2ban jails in `JAIL`.
+- **Changed**: what fails is looked at again before it counts as down, so a service that is just
+  restarting is not an alarm.
+- **Fixed**: RAM and CPU were always 0 % on Debian and Ubuntu servers with 2 GB or more.
+- **Fixed**: what can't be read is an error, not a zero: fail2ban or Docker stopped, a certificate that
+  can't be read, no network to look for updates.
+- **Fixed**: a probe that hung was left running as root after its time was up.
+- **Fixed**: UptimeRobot sends each alert only once, so if Telegram can't be reached at that moment it is
+  kept and sent later.
+- **Fixed**: after a restart it could handle the last button or command again. Now it does not, and a
+  "Yes, restart" pressed while the server had no network does nothing when it is back.
+
+### `form-email-to-telegram`
+- **Fixed**: a message on the same line as its label (`Message: hello`) was lost, and an empty field took
+  the next label as its value.
+- **Fixed**: an email stays unread until Telegram takes it, whatever goes wrong, and it is not sent twice
+  if the connection drops before it is marked as read.
+- **Fixed**: accents in the subject to look for, the folder and the password.
+- **New**: the names of the attached files, and a note when a text is cut because it is too long.
+- **Changed**: the emails that are not from the form are left exactly as they were.
+- **Changed**: with the mailbox failing it tries every 5 minutes instead of every minute, because many
+  mail servers block whoever keeps trying a wrong password.
+
+### `telegram-personal-assistant`
+- **New**: `/undo` deletes the last expense or link it saved, and `/month` takes any month (`/month 11`,
+  `/month november`, `/month 2025-11`, `/month last`).
+- **Fixed**: `1.200` was saved as 1.2 and `1.234,56` as 1.234, and in `2 coffees 3€` the amount was 2.
+- **Fixed**: `/month` added euros and dollars together. Now each currency has its own total, and rows
+  typed by hand in the sheet count too.
+- **Fixed**: a feed with many news left the others out of the digest. Now they take turns, and the digest
+  says which ones could not be read.
+- **Fixed**: a link is saved even if Gemini fails, and links with accents or behind a 308 redirect work.
+- **Changed**: the agenda leaves out the invitations you declined.
+- **Changed**: Google is asked again when the problem is temporary, except to add a row that may already
+  be there: the bot tells you instead of writing it twice.
+
+### `client-agency-toolkit`
+- **New: availability.** The history of each site for the last 92 days, with its outages: a weekly summary
+  on Telegram (`UPTIME_SUMMARY_DAY`), the command `uptime.py`, and in the client's report if you want
+  (`REPORT_UPTIME`).
+- **New: recurring invoices**, every month, quarter or year, with a JSON file for each one in
+  `/etc/agency-toolkit/recurring/`.
+- **New in the invoices**: automatic numbers (`{year}-{n:03}`), withholding (the Spanish IRPF), the client's
+  address, a due date, payment details, notes, and a blind copy for you (`INVOICE_COPY_TO`). A copy of each
+  one stays on the server: the same number is not sent twice, `--list` shows them and `--again` sends one
+  again.
+- **New: a report for each client**, with a file in `/etc/agency-toolkit/reports/`. It compares visitors
+  and pageviews with the week before, and nobody gets the same one twice.
+- **New in the monitor**: a text that the page must have (`Label|URL|text`), and an alert when a certificate
+  is about to expire. That one is on by default (`UPTIME_CERT_DAYS=0` turns it off).
+- **Changed**: a site that fails is checked twice more before you are told. If none answers and neither
+  does Telegram, it is the server that has no connection, and nobody counts as down.
+- **Fixed**: a site whose redirects went round in circles counted as up. So did, with Python 3.9 and 3.10,
+  whatever was behind a 308 redirect.
+- **Fixed**: the installer did not restart the service after an update, and it wiped the pages of the
+  invoice and the report if you had restyled them. Yours now live in `/etc/agency-toolkit/`, and the
+  installer moves them there.
+- **Security**: the systemd unit has no capabilities, a filter of system calls and limits of memory and CPU
+  (the one of `telegram-personal-assistant` too).
+
+### The repo
+- `tools/sync_shared.py` copies the shared modules to every template.
+- CI also runs the four installers, Python 3.14, and checks that both languages of each README say the
+  same. The actions are pinned to a commit, and Dependabot tells when there is a new version.
+
+## [1.0.0] - 2026-10-31
+
+First version with a number, and with its [release](https://github.com/miguelmartt/vertice-automations/releases/tag/v1.0.0):
+everything below.
 
 ## 2026-10-31 — Security hardening: VertiGuard and form → Telegram
 
@@ -166,3 +270,7 @@ The n8n versions are kept in the [`n8n-final`](https://github.com/miguelmartt/ve
   monitor a self-hosted VPS (service health, disk/RAM, SSL expiry, backup watchdog, fail2ban report,
   external uptime, system updates, on-demand status) with Telegram alerts, plus an installer and
   helper scripts.
+
+[Unreleased]: https://github.com/miguelmartt/vertice-automations/compare/v1.1.0...main
+[1.1.0]: https://github.com/miguelmartt/vertice-automations/compare/v1.0.0...v1.1.0
+[1.0.0]: https://github.com/miguelmartt/vertice-automations/releases/tag/v1.0.0
