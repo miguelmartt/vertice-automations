@@ -1,6 +1,12 @@
+import contextlib
+import imaplib
+import io
+import os
 import re
 import ssl
 import string
+import tempfile
+import threading
 import time
 import unittest
 from email.message import EmailMessage
@@ -11,7 +17,9 @@ import form_to_telegram
 import inbox as inbox_module
 import messages
 import telegram
-from inbox import FAILED, ForwardError, Inbox
+from inbox import FAILED, SEEN, ForwardError, Inbox
+
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 
 FORM_EMAIL = """Nuevo contacto desde la web
 
@@ -80,6 +88,47 @@ class SummaryTest(unittest.TestCase):
         self.assertIn("Asunto: Nuevo contacto", text)
         self.assertIn("Hola, ¿hacéis webs?", text)
 
+    def test_a_message_on_the_same_line_is_not_lost(self):
+        for start, line in (("Mensaje", "Mensaje: Hola: buenas"), ("Mensaje:", "Mensaje: Hola: buenas"),
+                            ("Mensaje", "Mensaje del cliente: Hola: buenas"), ("mensaje", "MENSAJE : Hola: buenas")):
+            box = inbox(fields=["Email"], message_start=start, message_end="Responder a")
+            text = box.summary(make_email(f"Email: ana@example.com\n{line}\nAdiós\nResponder a: x"))
+            self.assertTrue(text.endswith("💬 Mensaje:\nHola: buenas\nAdiós"), text)
+
+    def test_an_empty_field_does_not_take_the_next_one(self):
+        box = inbox(fields=["Empresa", "Teléfono", "Email:", "Web"], message_start="Mensaje:")
+        lines = ["Empresa:", "Teléfono", "600", "Email", "Web: ", "Mensaje:", "Hola"]
+        found, message, _ = box.read(make_email("\n".join(lines)))
+        self.assertEqual((found, message), ({"Teléfono": "600"}, "Hola"))
+
+    def test_the_label_of_a_field(self):
+        for line, expected in (("Email: a@example.com", "a@example.com"), ("EMAIL : a", "a"), ("Email a", "a"),
+                               ("Email*: a", "a"), ("Emails enviados: 3", ""), ("Email(s): a", "(s): a")):
+            self.assertEqual(inbox_module.field([line], "Email", ["Email"]), expected, line)
+        # The one with its colon wins over a line that only starts the same.
+        self.assertEqual(inbox_module.field(["Email de prueba", "Email: a"], "Email", []), "a")
+
+    def test_says_what_it_leaves_out(self):
+        box = inbox(fields=["Empresa"], message_start="Mensaje")
+        text = box.summary(make_email("Empresa: ACME\nMensaje\n" + "largo\n" * 2000))
+        self.assertEqual(len(text), telegram.MAX_TEXT)
+        self.assertTrue(text.endswith("…\n\n✂️ Es más largo: el resto está en el buzón."))
+        text = inbox().summary(make_email("x" * 2000))
+        self.assertTrue(text.endswith("x\n\n✂️ Es más largo: el resto está en el buzón."))
+        self.assertNotIn("✂️", inbox().summary(make_email("x" * 1500)))
+
+    def test_attached_files_are_named(self):
+        msg = make_email("Empresa: ACME")
+        for i in range(7):
+            msg.add_attachment(b"%PDF", maintype="application", subtype="pdf", filename=f"plano {i}\t.pdf")
+        text = inbox(fields=["Empresa"]).summary(msg)
+        self.assertTrue(text.endswith("Empresa: ACME\n\n📎 Trae 7 adjunto(s): plano 0 .pdf, plano 1 .pdf, plano 2 .pdf, "
+                                      "plano 3 .pdf, plano 4 .pdf. En el buzón."), text)
+        logo = make_email("<p>Empresa: ACME</p>", html=True)
+        logo.add_related(b"PNG", maintype="image", subtype="png", cid="<logo>", filename="logo.png",
+                         disposition="inline")
+        self.assertNotIn("📎", inbox(fields=["Empresa"]).summary(logo))
+
     def test_html_only_email(self):
         body = "<html><head><style>p{}</style></head><body><p>Empresa: ACME</p></body></html>"
         text = inbox(fields=["Empresa"]).summary(make_email(body, html=True))
@@ -100,37 +149,57 @@ class HtmlTest(unittest.TestCase):
 
 
 class FakeImap:
-    """A mailbox in memory: {b"1": EmailMessage or bytes}. Flags stick between checks."""
+    """A mailbox in memory: {b"1": EmailMessage or bytes}, by UID. Flags stick between checks."""
 
-    def __init__(self, emails, keywords=True, sizes=None, broken=()):
+    def __init__(self, emails, keywords=True, sizes=None, broken=(), marks=True):
         self.emails = {num: m if isinstance(m, bytes) else m.as_bytes() for num, m in emails.items()}
         self.flags = {num: set() for num in self.emails}
         self.keywords = keywords
+        self.marks = marks  # False: it refuses every flag; None: the connection goes down when asked for one
         self.sizes = sizes or {}
         self.broken = broken  # emails the server won't hand over
+        self.validity = b"1"
         self.fetched = []
         self.searched = None
         self.ssl_context = None
+        self.open = 0
 
     def __call__(self, host, port, ssl_context=None, timeout=None):
         self.ssl_context = ssl_context
+        self.open += 1
         return self
 
     def login(self, user, password):
-        pass
+        if password == "wrong":
+            raise imaplib.IMAP4.error(b"[AUTHENTICATIONFAILED] Authentication failed.")
 
-    def select(self, folder):
+    def authenticate(self, mechanism, answer):
+        self.authenticated = (mechanism, answer(b""))
+
+    def select(self, folder, readonly=False):
+        self.selected = (folder, readonly)
+        if "Missing" in folder:
+            return "NO", [b"[NONEXISTENT] Unknown Mailbox: Missing"]
         return "OK", [str(len(self.emails)).encode()]
 
-    def search(self, charset, *criteria):
+    def response(self, code):
+        return code, [self.validity]
+
+    def uid(self, command, *args):
+        return {"SEARCH": self.search, "FETCH": self.fetch, "STORE": self.store}[command](*args)
+
+    def search(self, *criteria):
         self.searched = criteria
-        return "OK", [b" ".join(n for n in self.emails if not self.flags[n] & {"\\Seen", FAILED})]
+        found = [n for n in self.emails if "UNSEEN" not in criteria or not self.flags[n] & {SEEN, FAILED}]
+        return "OK", [b" ".join(found) if found else None]
 
     def fetch(self, num, what):
         self.fetched.append((num, what))
         if num in self.broken:
             return "NO", [b"[UNAVAILABLE] Internal error occurred"]
         raw = self.emails[num]
+        if raw is None:
+            return "OK", [None]  # what imaplib gives for an email that has just been deleted
         if "HEADER.FIELDS" in what:
             head = re.split(rb"\r?\n\r?\n", raw, maxsplit=1)[0] + b"\n\n"
             size = self.sizes.get(num, len(raw))
@@ -139,13 +208,15 @@ class FakeImap:
         return "OK", [(num + b" (BODY[] {%d}" % len(raw), raw), b")"]
 
     def store(self, num, flags, value):
-        if value == FAILED and not self.keywords:
+        if self.marks is None:
+            raise imaplib.IMAP4.abort("socket error: EOF")
+        if not self.marks or (value == FAILED and not self.keywords):
             return "NO", [b"[CANNOT] No permanent keywords"]
         self.flags[num].add(value)
         return "OK", [b""]
 
     def logout(self):
-        pass
+        self.open -= 1
 
 
 def check(imap, box=None, send=None):
@@ -164,9 +235,86 @@ class CheckTest(unittest.TestCase):
                          b"2": make_email("spam", subject="Newsletter")})
         count, sent = check(imap)
         self.assertEqual(count, 1)
-        self.assertEqual(imap.flags, {b"1": {"\\Seen"}, b"2": {FAILED}})  # loose server match: skipped, not refetched
+        self.assertEqual(imap.flags, {b"1": {SEEN}, b"2": set()})  # a loose match of the server: left alone
         self.assertEqual(sent, ["📬 New contact from your website\n\nName: Ana"])
         self.assertEqual(imap.searched, ("UNSEEN", "UNKEYWORD", FAILED, "SUBJECT", '"New contact"'))
+        self.assertEqual((imap.selected, imap.open), (('"INBOX"', False), 0))
+
+    def test_what_it_looks_for(self):
+        """Only ASCII goes in the search, and the whole subject is compared afterwards."""
+        for subject, sender, expected in (
+            ("New contact", "web@example.com", ("SUBJECT", '"New contact"')),
+            ("📩 Petición de contacto", "web@example.com", ("SUBJECT", '"n de contacto"')),
+            ('Say "hello there" \\ now', "web@example.com", ("SUBJECT", '"hello there"')),
+            ("Контакт", "web@example.com", ("FROM", '"web@example.com"')),
+            ("", "web@example.com", ("FROM", '"web@example.com"')),
+            ("", "", ()),
+        ):
+            imap = FakeImap({})
+            check(imap, inbox(subject=subject, sender=sender))
+            self.assertEqual(imap.searched, ("UNSEEN", "UNKEYWORD", FAILED, *expected), subject)
+
+    def test_subject_with_accents(self):
+        imap = FakeImap({
+            b"1": make_email("Name: Ana", subject="📩 PETICIO\u0301N de  contacto: Ana"),  # another way to write Ó
+            b"2": make_email("Name: Other", subject="Confirmación de contacto"),
+        })
+        count, sent = check(imap, inbox(subject="Petición de contacto", fields=["Name"]))
+        self.assertEqual((count, imap.flags), (1, {b"1": {SEEN}, b"2": set()}))
+
+    def test_emails_that_are_not_from_the_form_are_looked_at_once(self):
+        imap = FakeImap({str(i).encode(): make_email("x", subject="Newsletter") for i in range(30)})
+        imap.emails[b"99"] = make_email("Name: Ana", subject="New contact").as_bytes()
+        imap.flags[b"99"] = set()
+        box = inbox(subject="New contact", fields=["Name"])
+        self.assertEqual(check(imap, box)[0], 1)  # they don't count for the limit of emails per check
+        imap.fetched.clear()
+        self.assertEqual(check(imap, box), (0, []))
+        self.assertEqual(imap.fetched, [])
+
+    def test_a_server_that_will_not_mark_them(self):
+        """The email comes up in every search, but it is sent once."""
+        imap = FakeImap({b"1": make_email("Name: Ana", subject="New contact")}, marks=False)
+        box = inbox(subject="New contact", fields=["Name"])
+        with self.assertLogs("inbox", level="WARNING"):
+            self.assertEqual(check(imap, box)[0], 1)
+        self.assertEqual(check(imap, box), (0, []))
+        imap.validity = b"2"  # the server has numbered them again: UID 1 may be another email now
+        with self.assertLogs("inbox", level="WARNING"):
+            self.assertEqual(check(imap, box)[0], 1)
+
+    def test_the_connection_goes_down_before_marking_it(self):
+        imap = FakeImap({b"1": make_email("Name: Ana", subject="New contact"),
+                         b"2": make_email("Name: X", subject="New contact", sender="web@evil.example")}, marks=None)
+        box, sent = inbox(subject="New contact", fields=["Name"]), []
+        for _ in range(3):
+            with self.assertRaises(imaplib.IMAP4.abort):
+                check(imap, box, sent.append)
+        self.assertEqual(sent, ["📬 New contact from your website\n\nName: Ana"])
+        imap.marks = True
+        check(imap, box, sent.append)
+        self.assertEqual(len(sent), 2)
+        self.assertIn("Not forwarded: 1 email(s)", sent[1])
+        self.assertEqual((imap.flags, imap.open), ({b"1": {SEEN}, b"2": {FAILED}}, 0))
+
+    def test_an_email_deleted_in_the_meantime(self):
+        imap = FakeImap({b"1": make_email("Name: Ana", subject="New contact")})
+        imap.emails[b"1"] = None
+        self.assertEqual(check(imap), (0, []))
+
+    def test_login_and_folder(self):
+        imap = FakeImap({})
+        check(imap, inbox(password="contraseña"))
+        self.assertEqual(imap.authenticated, ("PLAIN", "\0contact@example.com\0contraseña".encode()))
+        with self.assertRaisesRegex(imaplib.IMAP4.error, r"does not accept the login: \[AUTHENTICATIONFAILED\] Auth"):
+            check(imap, inbox(password="wrong"))
+        with self.assertRaisesRegex(imaplib.IMAP4.error, "'Missing' can't be opened: .*Unknown Mailbox"):
+            check(imap, inbox(folder="Missing"))
+        self.assertEqual(imap.open, 0)
+        for name, expected in (("INBOX", '"INBOX"'), ("Web forms", '"Web forms"'), ('"Web forms"', '"Web forms"'),
+                               ("Formulários & más", '"Formul&AOE-rios &- m&AOE-s"'), ('a"b\\c', '"a\\"b\\\\c"'),
+                               ("Formul&AOE-rios", '"Formul&AOE-rios"')):
+            self.assertEqual(inbox_module.folder_name(name), expected)
 
     def test_the_server_certificate_is_checked(self):
         imap = FakeImap({})
@@ -193,7 +341,7 @@ class CheckTest(unittest.TestCase):
         self.assertIn("Name: Empty charset", sent[1])
         self.assertEqual(sent[4], "📬 New contact from your website\n\nName: Good")
         for num, flags in imap.flags.items():
-            self.assertTrue(flags & {"\\Seen", FAILED}, num)  # every one is done with: none comes back
+            self.assertTrue(flags & {SEEN, FAILED}, num)  # every one is done with: none comes back
         for text in sent:
             if "could not be forwarded" in text:
                 subject = text.splitlines()[1]
@@ -250,13 +398,28 @@ class CheckTest(unittest.TestCase):
 
     def test_telegram_down_leaves_the_email_for_the_next_check(self):
         imap = FakeImap({b"1": make_email("Name: Ana", subject="New contact")})
+        box = inbox(subject="New contact", fields=["Name"])
+        for status in (None, 401, 403, 429, 502):  # nothing to do with what the email says
+            def send(text):
+                raise telegram.TelegramError("sendMessage: no", status=status)
+
+            with self.assertRaises(ForwardError):
+                check(imap, box, send)
+            self.assertEqual(imap.flags[b"1"], set())
+        self.assertEqual(check(imap, box)[0], 1)
+
+    def test_the_notice_about_the_rejected_ones_waits_for_telegram(self):
+        imap = FakeImap({str(i).encode(): make_email("x", subject="New contact", sender="web@evil.example")
+                         for i in range(3)})
+        box = inbox(subject="New contact")
 
         def send(text):
             raise telegram.TelegramError("sendMessage: timed out")
 
-        with self.assertLogs("inbox", level="WARNING"), self.assertRaises(ForwardError):
-            check(imap, send=send)
-        self.assertEqual(imap.flags[b"1"], set())
+        with self.assertLogs("inbox", level="WARNING"):
+            check(imap, box, send)
+        self.assertIn("Not forwarded: 3 email(s)", check(imap, box)[1][0])
+        self.assertEqual(check(imap, box)[1], [])
 
     def test_an_email_telegram_refuses_gets_a_notice(self):
         imap = FakeImap({b"1": make_email("Name: Ana", subject="New contact: Ana")})
@@ -264,7 +427,7 @@ class CheckTest(unittest.TestCase):
 
         def send(text):
             if "Name: Ana" in text:
-                raise telegram.TelegramError("sendMessage: HTTP 400 Bad Request")
+                raise telegram.TelegramError("sendMessage: HTTP 400 Bad Request", status=400)
             sent.append(text)
 
         with self.assertLogs("inbox", level="WARNING"):
@@ -280,21 +443,24 @@ class CheckTest(unittest.TestCase):
         self.assertEqual(count, 1)
         self.assertEqual(sent, ["⚠️ A form email could not be forwarded.\nSubject: ?\nRead it in the mailbox.",
                                 "📬 New contact from your website\n\nName: B"])
-        self.assertEqual(imap.flags, {b"1": {FAILED}, b"2": {"\\Seen"}})
+        self.assertEqual(imap.flags, {b"1": {FAILED}, b"2": {SEEN}})
 
     def test_a_server_without_keywords_marks_it_as_read(self):
         imap = FakeImap({b"1": make_email("Name: X", subject="New contact", sender="web@evil.example")}, keywords=False)
         with self.assertLogs("inbox", level="INFO"):
             check(imap)
-        self.assertEqual(imap.flags[b"1"], {"\\Seen"})
+        self.assertEqual(imap.flags[b"1"], {SEEN})
 
 
 class FakeTelegram:
     def __init__(self):
         self.texts = []
         self.extra = []
+        self.fails = False
 
     def send(self, chat_id, text, **extra):
+        if self.fails:
+            raise telegram.TelegramError("sendMessage: network is unreachable", temporary=True)
         self.texts.append(text)
         self.extra.append(extra)
 
@@ -331,6 +497,50 @@ class WatcherTest(unittest.TestCase):
         self.assertEqual(len(tg.texts), 2)
         self.assertIn("again", tg.texts[1])
 
+    def test_the_alert_waits_for_telegram(self):
+        box, tg = BrokenInbox(OSError("no route to host")), FakeTelegram()
+        watcher = form_to_telegram.Watcher(box, tg, 42, failures_before_alert=2)
+        tg.fails = True  # the whole network is down
+        with self.assertLogs("form-to-telegram", level="WARNING"):
+            for _ in range(4):
+                watcher.check_once()
+            tg.fails = False
+            watcher.check_once()
+            self.assertEqual(len(tg.texts), 1)
+            tg.fails, box.error = True, None
+            watcher.check_once()
+        tg.fails = False
+        watcher.check_once()
+        watcher.check_once()
+        self.assertEqual([text[0] for text in tg.texts], ["⚠", "✅"])
+
+    def test_no_news_of_a_recovery_nobody_knew_about(self):
+        box, tg = BrokenInbox(OSError("no route to host")), FakeTelegram()
+        watcher = form_to_telegram.Watcher(box, tg, 42, failures_before_alert=1)
+        tg.fails = True
+        with self.assertLogs("form-to-telegram", level="WARNING"):
+            watcher.check_once()
+        tg.fails, box.error = False, None
+        watcher.check_once()
+        self.assertEqual(tg.texts, [])
+
+    def test_slows_down_while_the_mailbox_fails(self):
+        watcher = form_to_telegram.Watcher(BrokenInbox(OSError("login failed")), FakeTelegram(), 42,
+                                           every=60, failures_before_alert=2)
+        waits = []
+
+        class Stop(threading.Event):
+            def wait(self, seconds):
+                waits.append(seconds)
+                if len(waits) == 3:
+                    watcher.inbox.error = None
+                if len(waits) == 4:
+                    self.set()
+
+        with self.assertLogs("form-to-telegram", level="WARNING"):
+            watcher.loop(Stop())
+        self.assertEqual(waits, [60, 300, 300, 60])
+
     def test_telegram_failing_is_not_the_mailbox_failing(self):
         box, tg = BrokenInbox(ForwardError("TelegramError: 'timed out'")), FakeTelegram()
         watcher = form_to_telegram.Watcher(box, tg, 42, failures_before_alert=1)
@@ -356,7 +566,8 @@ class WatcherTest(unittest.TestCase):
                                 ({"FORM_FROM": "any"}, ("", ""))):
             box = form_to_telegram.build(config.Config({**values, **extra})).inbox
             self.assertEqual((box.sender, box.dkim_domain), expected, extra)
-        for broken in ({"FORM_FROM": ""}, {"FORM_FROM": "example.com"}, {"TELEGRAM_CHAT_ID": ""}):
+        for broken in ({"FORM_FROM": ""}, {"FORM_FROM": "example.com"}, {"TELEGRAM_CHAT_ID": ""},
+                       {"TELEGRAM_CHAT_ID": "@me"}, {"CHECK_EVERY_SECONDS": "0"}, {"IMAP_PORT": "imaps"}):
             with self.assertRaises(config.ConfigError, msg=broken):
                 form_to_telegram.build(config.Config({**values, **broken}))
         with self.assertRaises(telegram.TelegramError):
@@ -367,6 +578,94 @@ class WatcherTest(unittest.TestCase):
         self.assertTrue(text.startswith("ValueError: "))
         self.assertNotIn("\n", text)
         self.assertLessEqual(len(text), len("ValueError: ") + 200)
+
+
+class CommandLineTest(unittest.TestCase):
+    """--check and what the service does with wrong settings."""
+
+    def run_main(self, *argv, imap=None, **settings):
+        values = {"TELEGRAM_CHAT_ID": "42", "BOT_TOKEN": "123:TEST", "IMAP_HOST": "imap.example.com",
+                  "IMAP_USER": "contact@example.com", "IMAP_PASSWORD": "secret-password", "SUBJECT_KEYWORD": "New contact",
+                  "FORM_FROM": "web@example.com", "FIELDS": "Name,Phone", "MESSAGE_START": "Message", **settings}
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "settings.env")
+            with open(path, "w", encoding="utf-8") as f:
+                f.writelines(f"{key}={value}\n" for key, value in values.items())
+            out = io.StringIO()
+            with mock.patch("imaplib.IMAP4_SSL", imap or FakeImap({})), contextlib.redirect_stdout(out), \
+                    mock.patch.object(telegram.Telegram, "call", return_value={"username": "leads_bot"}) as call:
+                code = form_to_telegram.main([*argv, path])
+        self.methods = [c.args[0] for c in call.call_args_list]
+        self.assertNotIn("secret-password", out.getvalue())
+        return code, out.getvalue()
+
+    def test_everything_works(self):
+        imap = FakeImap({b"1": make_email("Name: Ana\nMessage: Hello", subject="New contact: Ana"),
+                         b"2": make_email("x", subject="Newsletter")})
+        code, out = self.run_main("--check", imap=imap)
+        self.assertEqual(code, 0, out)
+        self.assertIn("ok   Telegram: @leads_bot can write to the chat 42", out)
+        self.assertIn('ok   Mailbox: contact@example.com can read INBOX; 2 form email(s) waiting', out)
+        self.assertIn("ok   Last form email: it would be forwarded; fields found: Name; empty or not there: Phone; "
+                      "the message too", out)
+        self.assertNotIn("Ana", out)  # nothing about the visitor
+        self.assertEqual(self.methods, ["getMe", "sendChatAction"])
+        self.assertEqual((imap.flags, imap.selected), ({b"1": set(), b"2": set()}, ('"INBOX"', True)))
+
+    def test_what_is_wrong_with_the_last_email(self):
+        def last(sender="web@example.com", auth=DKIM_OK, **settings):
+            imap = FakeImap({b"1": make_email("Name: Ana", subject="New contact", sender=sender, auth=auth)})
+            return self.run_main("--check", imap=imap, **settings)
+
+        code, out = last(sender="wordpress@example.com")
+        self.assertIn("FAIL Last form email: it comes from wordpress@example.com, not from FORM_FROM (web@example.com)", out)
+        self.assertEqual(code, 1)
+        code, out = last(auth=None)
+        self.assertIn("does not say that it has a valid DKIM signature", out)
+        code, out = last(auth="mx.example.net; dkim=pass header.d=mailer.example")
+        self.assertIn("the signature is of mailer.example, not of example.com", out)
+        code, out = last(DKIM_DOMAIN="off")
+        self.assertIn("!!   Last form email: DKIM_DOMAIN is off, but example.com signed it", out)
+        self.assertEqual(code, 0)
+        code, out = last(auth=None, DKIM_DOMAIN="off")
+        self.assertNotIn("!!", out)
+
+    def test_nothing_to_look_at_or_too_big(self):
+        code, out = self.run_main("--check")
+        self.assertIn("off  Last form email: there is none with that subject yet", out)
+        self.assertEqual(code, 0)
+        imap = FakeImap({b"1": make_email("Name: Ana", subject="New contact")}, sizes={b"1": 50 * 1024 * 1024})
+        code, out = self.run_main("--check", imap=imap)
+        self.assertIn("too big: you would only get a notice", out)
+
+    def test_the_mailbox_does_not_open(self):
+        code, out = self.run_main("--check", IMAP_FOLDER="Missing")
+        self.assertIn("FAIL Mailbox: the folder 'Missing' can't be opened", out)
+        self.assertEqual(code, 1)
+
+        def refused(*args, **kwargs):
+            raise ssl.SSLError("wrong version number")
+
+        code, out = self.run_main("--check", imap=refused, IMAP_PORT="143")
+        self.assertIn("FAIL Mailbox: imap.example.com, port 143: ", out)
+        self.assertIn("IMAP_PORT has to be the one for SSL/TLS", out)
+
+    def test_wrong_settings(self):
+        for broken in ({"FORM_FROM": ""}, {"BOT_TOKEN": "REPLACE_ME"}, {"LANGUAGE": "fr"}):
+            code, out = self.run_main("--check", **broken)
+            self.assertIn("FAIL Settings: ", out)
+            self.assertEqual(code, 1)
+            with self.assertLogs("form-to-telegram", level="ERROR"):
+                self.assertEqual(self.run_main(**broken)[0], 78)  # systemd does not try again
+        code, out = self.run_main("--check", FORM_FORM="x")
+        self.assertIn("!!   Settings: FORM_FORM is not one of the settings", out)
+
+    def test_the_unit_and_the_example_are_right(self):
+        with open(os.path.join(ROOT, "systemd", "form-to-telegram.service"), encoding="utf-8") as f:
+            self.assertIn(f"RestartPreventExitStatus={config.EXIT_CODE}\n", f.read())
+        cfg = config.load(os.path.join(ROOT, "form-to-telegram.env.example"))
+        cfg["BOT_TOKEN"], cfg["TELEGRAM_CHAT_ID"] = "123:TEST", "42"
+        form_to_telegram.build(cfg)
 
 
 class MessagesTest(unittest.TestCase):

@@ -16,16 +16,18 @@ Python 3.9+, solo librería estándar, gestionado por systemd.
 Formulario web ──correo──▶ tu buzón ◀──IMAP cada 60 s── form-to-telegram ──▶ Telegram
 ```
 
-- Cada `CHECK_EVERY_SECONDS` busca correos **sin leer** cuyo asunto contenga `SUBJECT_KEYWORD`, así
-  que ignora el resto de la bandeja.
+- Cada `CHECK_EVERY_SECONDS` busca correos **sin leer** cuyo asunto contenga `SUBJECT_KEYWORD`. El
+  resto de la bandeja se queda exactamente como está.
 - Solo pasan los correos **de tu web**: enviados desde `FORM_FROM` y, por defecto, con una firma DKIM
   de ese dominio que tu servidor de correo ha comprobado (mira [Comprobar el remitente](#comprobar-el-remitente)).
   Cualquiera puede mandarte un correo con el asunto adecuado; así no se cuelan falsos en tu chat.
-- Cada uno se convierte en un mensaje corto, se manda a tu chat y se **marca como leído**, para que
-  nunca te avise dos veces.
+- Cada uno se convierte en un mensaje corto, se manda a tu chat y se **marca como leído**, para que no
+  te avise dos veces, ni siquiera si se corta la conexión entre una cosa y la otra.
 - Si le dices qué etiquetas usa tu formulario (`FIELDS=Nombre,Email,Teléfono`), saca esos valores
   (`Nombre: Ana`, o la etiqueta en una línea y el valor en la siguiente). `MESSAGE_START` y
-  `MESSAGE_END` recogen el mensaje libre. Sin ellos, te llegan el asunto y el cuerpo.
+  `MESSAGE_END` recogen el mensaje libre. Sin ellos, te llegan el asunto y el cuerpo. También salen los
+  nombres de los ficheros adjuntos y, si el texto no cabe en Telegram, avisa de que el resto está en el
+  buzón.
 - Cada correo se trata por separado, así que uno roto nunca frena a los demás. Uno demasiado grande
   (más de 5 MB, que no llega a descargarse) o que no se puede leer se cambia por un aviso corto con su
   asunto; uno que no viene de tu web se queda fuera, con un mensaje por comprobación que dice cuántos.
@@ -34,8 +36,9 @@ Formulario web ──correo──▶ tu buzón ◀──IMAP cada 60 s── for
 - Como mucho 10 correos por comprobación; el resto llega en la siguiente. Las vistas previas de
   enlaces van desactivadas y, si Telegram pide ir más despacio, espera lo que diga.
 - Si no puede leer el buzón varias veces seguidas (`FAILURES_BEFORE_ALERT`, 5 por defecto), te lo
-  dice una vez, y otra cuando vuelve a funcionar. Si lo que falla es Telegram, el correo espera a la
-  siguiente comprobación.
+  dice una vez, y otra cuando vuelve a funcionar. Mientras tanto lo intenta cada 5 minutos, porque muchos
+  servidores de correo bloquean a quien insiste con una contraseña mala. Si lo que falla es Telegram, el
+  correo espera a la siguiente comprobación, sin leer.
 - Se verifica el certificado del servidor IMAP, y el bot solo envía mensajes, así que puedes
   reutilizar cualquier bot que ya tengas.
 
@@ -68,21 +71,31 @@ Después edita `/etc/form-to-telegram/form-to-telegram.env`:
 |---|---|
 | `TELEGRAM_CHAT_ID`, `BOT_TOKEN` | tu chat ID ([@userinfobot](https://t.me/userinfobot)) y un bot de [@BotFather](https://t.me/BotFather) |
 | `IMAP_HOST`, `IMAP_PORT`, `IMAP_USER`, `IMAP_PASSWORD`, `IMAP_FOLDER` | el buzón que recibe los correos del formulario (IMAP con SSL, puerto 993) |
-| `SUBJECT_KEYWORD` | texto que llevan en el asunto los correos del formulario (mejor sin tildes ni emojis) |
+| `SUBJECT_KEYWORD` | texto que llevan en el asunto los correos del formulario; vacío = todos los de `FORM_FROM` |
 | `FORM_FROM` | obligatorio: la dirección From con la que tu web manda los correos del formulario; `any` = cualquier remitente (no recomendado) |
 | `DKIM_DOMAIN` | el dominio cuya firma DKIM tiene que pasar; vacío = el dominio de `FORM_FROM`, `off` = sin comprobar DKIM |
 | `SITE_NAME` | opcional, aparece en el título |
 | `FIELDS` | opcional, etiquetas que sacar, separadas por comas y en orden |
-| `MESSAGE_START`, `MESSAGE_END` | opcional, líneas donde empieza y acaba el mensaje libre |
+| `MESSAGE_START`, `MESSAGE_END` | opcional, cómo empieza la línea donde arranca el mensaje libre y la línea donde acaba |
 | `LANGUAGE` | `en` o `es` |
 | `CHECK_EVERY_SECONDS`, `FAILURES_BEFORE_ALERT` | cada cuánto mira y cuándo se queja |
 
-Arráncalo y mándate una prueba desde el formulario:
+Mándate una prueba desde el formulario, comprueba la configuración y arráncalo:
 
 ```bash
+sudo -u form-to-telegram python3 /opt/form-to-telegram/app/form_to_telegram.py --check
 sudo systemctl enable --now form-to-telegram
 journalctl -u form-to-telegram -f
 ```
+
+`--check` abre el buzón (en solo lectura) y el bot, y dice si el último correo del formulario se
+reenviaría, qué campos encuentra en él y, si no, por qué. No manda ningún mensaje, no marca nada como
+leído y nunca enseña lo que escribió el visitante, así que vale igual más adelante, con el servicio en
+marcha.
+
+Los correos que ya estén sin leer cuando arranca también se reenvían: marca antes como leídos los viejos.
+Si usas también [VertiGuard](../vertiguard/), añade `form-to-telegram` a sus `SERVICES` y te avisará si
+este servicio se para.
 
 El servicio corre con su propio usuario y con el endurecimiento de systemd (`ProtectSystem=strict`,
 `NoNewPrivileges`, sin capacidades, filtro de llamadas al sistema, solo sockets IP y locales…) y con
@@ -90,7 +103,7 @@ un tope de 256 MB de memoria y media CPU; solo necesita salir a la red.
 
 ### Comprobar el remitente
 
-Abre uno de los correos del formulario en tu cliente de correo y mira su código fuente («Mostrar
+`--check` te dice si el último correo del formulario pasa. Para verlo por ti mismo, abre uno de los correos del formulario en tu cliente de correo y mira su código fuente («Mostrar
 original», «Ver código fuente»). La **primera** línea `Authentication-Results:` es la que añadió tu
 servidor de correo, y debería decir `dkim=pass` con `header.d=example.com` (o `header.i=@example.com`),
 tu dominio. Solo cuenta esa primera: las que haya más abajo venían con el correo y las pudo escribir
@@ -110,6 +123,8 @@ quedado fuera.
 ```bash
 cd vertice-automations && git pull && sudo bash templates/form-email-to-telegram/install.sh
 ```
+
+Tu configuración se conserva. El instalador reinicia el servicio y comprueba que sigue en pie.
 
 Si vienes de una versión anterior al endurecimiento del 2026-10-31: `FORM_FROM` ahora es obligatorio.
 Mientras no esté en tu fichero de configuración, el instalador actualiza el código pero no reinicia el
