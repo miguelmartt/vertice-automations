@@ -39,13 +39,14 @@ if [ -z "${VERTIGUARD_LIMITED-}" ] && [ -f "$0" ]; then
   exit "$code"
 fi
 
-# each <folder> <function> <item>...: runs "function item" for up to 10 items at the same time and leaves what
-# each one prints in folder/<its position>. One after another, a few websites that hang would take too long.
+# each <function> <item>...: runs "function item" for up to 10 items at the same time and prints one line for each
+# as it ends: its position and what the function printed. One after another, a few websites that hang would take too
+# long. The lines go through a pipe: with the disk full there is no room for a file, and that is when it matters.
 each() {
-  local folder=$1 run=$2 n=0 item
-  shift 2
+  local run=$1 n=0 item
+  shift
   for item in "$@"; do
-    "$run" "$item" >"$folder/$n" 2>/dev/null &
+    echo "$n $("$run" "$item" 2>/dev/null)" &
     n=$((n + 1))
     if ((n % 10 == 0)); then wait; fi
   done
@@ -69,13 +70,14 @@ if [ -e "$PROBES_CONF" ]; then
   . "$PROBES_CONF"
 fi
 
-SERVICES="${SERVICES:-nginx}"
+# With a "-" alone, what is set to nothing on purpose stays empty.
+SERVICES="${SERVICES-nginx}"
 CONTAINERS="${CONTAINERS:-}"
 URLS="${URLS:-}"
 RESTARTABLE="${RESTARTABLE:-}"
 LE_LIVE="${LE_LIVE:-/etc/letsencrypt/live}"
 BACKUP_REMOTE="${BACKUP_REMOTE:-}"
-BACKUP_PREFIX="${BACKUP_PREFIX:-backup-}"
+BACKUP_PREFIX="${BACKUP_PREFIX-backup-}"
 JAIL="${JAIL:-sshd}"
 
 now() { date -Iseconds; }

@@ -93,9 +93,9 @@ Todos los mensajes están en inglés y en español (`LANGUAGE=en|es`).
   `unban_ip.sh` (valida la IP). El bot siempre pregunta antes de reiniciar.
 - El bot usa **long polling**: sin webhook y sin abrir puertos para Telegram. El webhook de
   UptimeRobot escucha solo en `127.0.0.1` y solo acepta peticiones que traigan `WEBHOOK_TOKEN`.
-- La unidad de systemd añade el endurecimiento que sigue dejando funcionar a sudo (`PrivateTmp`,
-  `ProtectSystem=full`, `UMask=0077`, límites de memoria y de tareas); sus comentarios explican qué se
-  queda fuera y por qué.
+- La unidad de systemd añade el endurecimiento que sigue dejando funcionar a sudo: root solo conserva las
+  capacidades que necesitan las sondas, el bot no ve los procesos de otros usuarios, `PrivateTmp`,
+  `ProtectSystem=full`, límites de memoria y de tareas... Sus comentarios explican qué se queda fuera y por qué.
 - Lo último que se avisó se guarda en `/var/lib/vertiguard/state.json`, para no repetir avisos tras
   un reinicio. También el último botón o comando atendido: ninguno se ejecuta dos veces, y un «Sí,
   reiniciar» pulsado mientras el servidor estaba sin red no hace nada cuando vuelve. Los logs van al
@@ -107,9 +107,9 @@ Todos los mensajes están en inglés y en español (`LANGUAGE=en|es`).
 
 - Linux con systemd, `sudo`, `curl`, `openssl` y **Python 3.9+** (lo traen AlmaLinux/RHEL 9,
   Debian 11+ y Ubuntu 22.04+).
-- Opcional, cada uno añade su parte al parte: fail2ban, rclone (copias), Let's Encrypt, Docker,
-  journald (accesos SSH), dnf o apt (actualizaciones), una clave de Google AI Studio (Gemini) y una
-  cuenta de UptimeRobot.
+- Opcional, cada uno añade su parte al parte: fail2ban, rclone (copias), Let's Encrypt, Docker (o
+  [Podman](#podman-en-lugar-de-docker-opcional)), journald (accesos SSH), dnf o apt (actualizaciones), una
+  clave de Google AI Studio (Gemini) y una cuenta de UptimeRobot.
 - Un bot de Telegram creado con [@BotFather](https://t.me/BotFather) y tu chat ID (pregúntaselo a
   [@userinfobot](https://t.me/userinfobot)).
 
@@ -131,12 +131,12 @@ pisa). Todavía no arranca nada.
 
    | Ajuste | Ejemplo | Para qué |
    |---|---|---|
-   | `SERVICES` | `"nginx mariadb"` | unidades de systemd que tienen que estar en marcha |
+   | `SERVICES` | `"nginx mariadb"` | unidades de systemd que tienen que estar en marcha (vacío = ninguna) |
    | `URLS` | `"https://example.com"` | webs que tienen que responder 2xx/3xx; también se vigila el certificado que sirve cada `https://` |
    | `CONTAINERS` | `"app db"` | contenedores de Docker que tienen que estar en marcha, y sanos si tienen health check |
    | `RESTARTABLE` | `"nginx"` | unidades que el bot puede reiniciar (vacío = sin botones de reinicio) |
    | `LE_LIVE` | `"/etc/letsencrypt/live"` | carpeta de los certificados |
-   | `BACKUP_REMOTE` / `BACKUP_PREFIX` | `"b2:mis-copias"` / `"backup-"` | remoto:ruta de rclone y prefijo del fichero antes de la fecha; remoto vacío = no se comprueban copias |
+   | `BACKUP_REMOTE` / `BACKUP_PREFIX` | `"b2:mis-copias"` / `"backup-"` | remoto:ruta de rclone, y lo que llevan los nombres de fichero antes de la fecha (vacío = nada); remoto vacío = no se comprueban copias |
    | `JAIL` | `"sshd nginx-botsearch"` | jails de fail2ban |
 
 2. **Secretos y opciones**: edita `/etc/vertiguard/vertiguard.env`.
@@ -164,8 +164,9 @@ pisa). Todavía no arranca nada.
 
    `--check` prueba la configuración, cada sonda, Telegram, Gemini y el puerto del webhook, y dice qué
    falla en cada caso. No manda ningún mensaje (en el chat solo se ve «escribiendo…» un momento), así que
-   vale igual más adelante, con el servicio en marcha. El log dice qué partes están en marcha (`alerts, bot, uptimerobot`). Abre el bot en Telegram, manda
-   `/menu` y escribe `/` para ver todos los comandos.
+   vale igual más adelante, con el servicio en marcha. El log dice qué partes están en marcha
+   (`alerts, bot, uptimerobot`). Abre el bot en Telegram, manda `/menu` y escribe `/` para ver todos los
+   comandos.
 
 ### Si se cae el servidor entero (opcional)
 
@@ -173,9 +174,22 @@ VertiGuard corre en el servidor que vigila, así que no puede avisarte de que es
 sin red. Tiene que hacerlo algo de fuera, y hay dos maneras:
 
 - **Un latido.** Crea una comprobación en un servicio como [healthchecks.io](https://healthchecks.io), con
-  un periodo de 5 minutos y unos cuantos más de margen, y pon su dirección en `HEARTBEAT_URL`. VertiGuard
-  la llama cada 5 minutos; si las llamadas paran, ese servicio te avisa.
+  un periodo de 5 minutos y 15 de margen (una comprobación lenta puede retrasar una llamada), y pon su
+  dirección en `HEARTBEAT_URL`. VertiGuard la llama cada 5 minutos; si las llamadas paran, ese servicio te
+  avisa.
 - **Un monitor de tu web**, como UptimeRobot.
+
+### Podman en lugar de Docker (opcional)
+
+Si en tu servidor `docker` es Podman (el paquete `podman-docker`), necesita un permiso más de los que el
+servicio da a sus sondas. Ejecuta `sudo systemctl edit vertiguard`, añade estas dos líneas y reinícialo:
+
+```ini
+[Service]
+CapabilityBoundingSet=CAP_SYS_ADMIN
+```
+
+VertiGuard ve los contenedores de root, no los que otros usuarios tengan en marcha sin él (*rootless*).
 
 ### UptimeRobot (opcional)
 

@@ -142,7 +142,8 @@ def assess(data, ctx):
                 (bad if state == "bad" else warn).append(t("issue_disk", mount=esc(disk["mount"]), pct=disk["pct"]))
             state = fmt.level(disk.get("inodes_pct", 0), ctx.resource_pct)
             if state != "ok":
-                (bad if state == "bad" else warn).append(t("issue_inodes", mount=esc(disk["mount"]), pct=disk["inodes_pct"]))
+                issue = t("issue_inodes", mount=esc(disk["mount"]), pct=disk["inodes_pct"])
+                (bad if state == "bad" else warn).append(issue)
         state = fmt.level(ram_pct(system), ctx.resource_pct)
         if state != "ok":
             (bad if state == "bad" else warn).append(t("issue_ram", pct=round(ram_pct(system))))
@@ -176,8 +177,8 @@ def assess(data, ctx):
     if docker:
         for c in docker.get("containers") or []:
             if container_state(c, docker) == "bad":
-                unhealthy = c.get("State") == "running"
-                warn.append(t("warn_container_unhealthy" if unhealthy else "warn_container", name=esc(c.get("Names", "?"))))
+                key = "warn_container_unhealthy" if c.get("State") == "running" else "warn_container"
+                warn.append(t(key, name=esc(c.get("Names", "?"))))
     for name, d in data.items():
         if isinstance(d, dict) and "error" in d:
             warn.append(t("warn_probe", what=t("name_" + name)))
@@ -415,8 +416,8 @@ def security(data, ctx):
                   t("f2b_24h", n=f2b.get("bans_24h", 0)),
                   t("f2b_total", n=f2b["tot_banned"])]
         if len(f2b.get("jails") or []) > 1:
-            lines += [t("f2b_jail_item", name=esc(j["name"]), now=j["cur_banned"], new=j["bans_24h"], total=j["tot_banned"])
-                      for j in f2b["jails"]]
+            lines += [t("f2b_jail_item", name=esc(j["name"]), now=j["cur_banned"], new=j["bans_24h"],
+                        total=j["tot_banned"]) for j in f2b["jails"]]
     if ssh:
         lines += ["", t("ssh_accepted", n=ssh["accepted"]), plural("sec_failed", ssh["failed"])]
         if ssh.get("last"):

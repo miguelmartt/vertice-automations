@@ -131,8 +131,9 @@ class Outbox:
                 log.info("UptimeRobot alert forwarded")
                 return
             except Exception as e:
-                if wait is None:
-                    log.error("Could not forward an UptimeRobot alert after %d tries: %s", len(self.waits) + 1, e)
+                # 400: Telegram does not want this one, now or later, and the ones behind it are waiting.
+                if wait is None or getattr(e, "status", None) == 400:
+                    log.error("Could not forward an UptimeRobot alert: %s", e)
                     return
                 log.warning("Could not forward an UptimeRobot alert, trying again in %d s: %s", wait, e)
             time.sleep(wait)

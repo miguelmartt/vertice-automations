@@ -137,25 +137,22 @@ class BotTest(unittest.TestCase):
         self.assertIn(("restart_service.sh", "nginx"), self.probes.ran)
         self.assertEqual(self.tg.edits[1]["text"], "✅ <b>nginx</b> reiniciado: active.")
 
-    def test_a_restart_confirmed_hours_ago_does_nothing(self):
-        # Pressed while the server had no network: Telegram delivers it when it is back.
-        self.tg.fails["answerCallbackQuery"] = TelegramError("answerCallbackQuery: HTTP 400 query is too old", status=400)
-        with self.assertLogs("bot", level="WARNING"):
-            self.bot.handle(button("ok:restart:nginx"))
-            self.bot.handle(button("ok:unban:192.0.2.7"))
-            self.bot.handle(button("v:services"))
-        self.assertEqual([r for r in self.probes.ran if r[0] in ("restart_service.sh", "unban_ip.sh")], [])
-        self.assertIn("no he hecho nada", self.tg.edits[0]["text"])
-        self.assertIn("v:report", buttons(self.tg.edits[0]["reply_markup"]))
-        self.assertIn("no he hecho nada", self.tg.edits[1]["text"])
-        self.assertIn("⚙️ Servicios", self.tg.edits[2]["text"])  # looking is always fine
-
-    def test_a_network_problem_does_not_stop_a_button(self):
-        self.tg.fails["answerCallbackQuery"] = TelegramError("answerCallbackQuery: timed out", temporary=True)
-        with self.assertLogs("bot", level="WARNING"):
-            self.bot.handle(button("ok:restart:nginx"))
-        self.assertIn(("restart_service.sh", "nginx"), self.probes.ran)
-        self.assertIn("reiniciado", self.tg.edits[0]["text"])
+    def test_a_restart_that_may_have_been_confirmed_hours_ago_does_nothing(self):
+        # Pressed while the server had no network: Telegram delivers it when it is back, and says that it is old,
+        # or does not get to say it if the network is still not right.
+        for error in (TelegramError("answerCallbackQuery: HTTP 400 query is too old", status=400),
+                      TelegramError("answerCallbackQuery: timed out", temporary=True)):
+            self.setUp()
+            self.tg.fails["answerCallbackQuery"] = error
+            with self.assertLogs("bot", level="WARNING"):
+                self.bot.handle(button("ok:restart:nginx"))
+                self.bot.handle(button("ok:unban:192.0.2.7"))
+                self.bot.handle(button("v:services"))
+            self.assertEqual([r for r in self.probes.ran if r[0] in ("restart_service.sh", "unban_ip.sh")], [])
+            self.assertIn("no he hecho nada", self.tg.edits[0]["text"])
+            self.assertIn("v:report", buttons(self.tg.edits[0]["reply_markup"]))
+            self.assertIn("no he hecho nada", self.tg.edits[1]["text"])
+            self.assertIn("⚙️ Servicios", self.tg.edits[2]["text"])  # looking is always fine
 
     def test_typing_is_only_a_courtesy(self):
         self.tg.fails["sendChatAction"] = TelegramError("sendChatAction: timed out", temporary=True)

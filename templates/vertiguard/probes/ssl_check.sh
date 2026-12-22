@@ -4,8 +4,6 @@ set -uo pipefail
 # shellcheck source=lib/common.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
 
-tmp=$(mktemp -d) || fail "could not create a temporary folder"
-trap 'rm -rf "$tmp"' EXIT
 now_s=$(date +%s)
 
 days_left() {  # reads "notAfter=Jan  1 00:00:00 2027 GMT" and prints the whole days left, or nothing
@@ -30,7 +28,8 @@ for d in "$LE_LIVE"/*/; do
 done
 
 # The certificate each website really serves: it may not be from Let's Encrypt, or be the old one because nobody
-# reloaded the web server after renewing it. A website that does not answer is for check_services.sh to tell.
+# reloaded the web server after renewing it. A website that does not answer is for check_services.sh to tell, but
+# here it is noted too: what was known about its certificate is still true.
 hosts=()
 read -r -d '' -a urls <<<"$URLS"
 for url in "${urls[@]}"; do
@@ -51,11 +50,14 @@ is_an_old_one() {  # is_an_old_one <name> <fingerprint>: certbot keeps every cer
   done
   return 1
 }
-each "$tmp" ask "${hosts[@]}"
+answers=() unanswered=""
+while read -r i answer; do answers[i]=$answer; done < <(each ask "${hosts[@]}")
 for i in "${!hosts[@]}"; do
-  read -r left fingerprint <"$tmp/$i" || continue
-  host=${hosts[i]%:*}
-  if [ -z "${days[$host]-}" ]; then
+  host=${hosts[i]%:*} left=${answers[i]-}
+  fingerprint=${left#* } left=${left%% *}
+  if [ -z "$left" ]; then
+    unanswered="$unanswered$(json_str "$host"),"
+  elif [ -z "${days[$host]-}" ]; then
     names+=("$host")
     days[$host]=$left
   elif [ -z "${unreadable[$host]-}" ] && ((left < ${days[$host]})); then
@@ -71,4 +73,4 @@ for name in "${names[@]}"; do
   [ -n "${not_reloaded[$name]-}" ] && items="$items,\"not_reloaded\":true"
   items="$items},"
 done
-printf '{"ts":"%s","certs":[%s]}\n' "$(now)" "${items%,}"
+printf '{"ts":"%s","certs":[%s],"unanswered":[%s]}\n' "$(now)" "${items%,}" "${unanswered%,}"

@@ -46,6 +46,9 @@ class ProbesTest(unittest.TestCase):
         self.assertEqual(r.returncode, code, r.stdout + r.stderr)
         return json.loads(r.stdout)
 
+    # What the real one does, for commands that only exist here as functions.
+    TIMEOUT = 'while [[ $1 == -* ]]; do shift; done; shift; "$@"'
+
     def test_json_str_drops_control_characters(self):
         script = f'. "{PROBES}/lib/common.sh"; json_str "$1"'
         value = 'a\x01b\x7fc\x1b[31m\rd\ne\tf"g\\h ñ'
@@ -117,6 +120,23 @@ class ProbesTest(unittest.TestCase):
         self.assertEqual(data["checks"], {"nginx": "OK", **{url: "OK" for url in urls}})
         self.assertEqual(data["ms"], {url: 100 for url in urls})
 
+    def test_a_full_disk_does_not_make_the_websites_look_down(self):
+        curl = {"mktemp": "return 1", "systemctl": "return 0", "curl": 'echo "200 0.1"'}
+        data = self.run_probe("check_services.sh", fakes=curl, URLS="https://example.com", TMPDIR="/none")
+        self.assertEqual(data["checks"], {"nginx": "OK", "https://example.com": "OK"})
+
+    def test_not_being_able_to_ask_is_not_a_website_that_is_down(self):
+        data = self.run_probe("check_services.sh", fakes={"systemctl": "return 0", "curl": "return 127"}, code=1,
+                              URLS="https://example.com")
+        self.assertEqual(data, {"error": "could not ask the websites: curl does not run"})
+
+    def test_what_is_set_to_nothing_stays_empty(self):
+        fakes = {"systemctl": "return 3", "rclone": 'echo "[]"; echo "$*" > "$TMP_DIR/rclone.args"'}
+        self.assertEqual(self.run_probe("check_services.sh", fakes=fakes, SERVICES="", URLS="")["checks"], {})
+        self.assertEqual(self.run_probe("backup_watchdog.sh", fakes=fakes, BACKUP_REMOTE="b2:x", BACKUP_PREFIX="")["prefix"], "")
+        with open(self.path("rclone.args")) as f:
+            self.assertIn("--include *", f.read())
+
     def test_why_a_website_does_not_answer(self):
         # curl says it with its exit code; the last argument is the URL.
         curl = ('case "${@: -1}" in *dns*) echo "000 0"; return 6 ;; *refused*) echo "000 0"; return 7 ;; '
@@ -132,16 +152,17 @@ class ProbesTest(unittest.TestCase):
         # Every command fails the first time only, as during a restart.
         once = 'm="$TMP_DIR/seen-$(tr -c a-z0-9 - <<<"%s")"; if [ -e "$m" ]; then %s; else touch "$m"; %s; fi'
         fakes = {"systemctl": 'case "$1" in is-active) ' + once % ("$*", "return 0", "return 3") + " ;; esac",
-                 "docker": once % ("$*", "echo running", "echo restarting"),
+                 "docker": '[ "$1" = ps ] && return; ' + once % ("$*", "echo running", "echo restarting"),
+                 "timeout": self.TIMEOUT,
                  "curl": once % ("${@: -1}", 'echo "200 0.1"', 'echo "502 0.1"')}
         data = self.run_probe("check_services.sh", fakes=fakes, SERVICES="nginx mariadb", CONTAINERS="web",
                               URLS="https://example.com")
         self.assertEqual(data["checks"], {"nginx": "OK", "mariadb": "OK", "container:web": "OK", "https://example.com": "OK"})
 
     def test_containers(self):
-        docker = ('case "$*" in *version*) return 0 ;; *" -- good") echo "running healthy" ;; *" -- plain") echo running ;; '
+        docker = ('case "$*" in "ps -q") return 0 ;; *" -- good") echo "running healthy" ;; *" -- plain") echo running ;; '
                   '*" -- sick") echo "running unhealthy" ;; *" -- off") echo exited ;; *) return 1 ;; esac')
-        fakes = {"systemctl": "return 0", "docker": docker}
+        fakes = {"systemctl": "return 0", "docker": docker, "timeout": self.TIMEOUT}
         data = self.run_probe("check_services.sh", fakes=fakes, SERVICES="nginx", CONTAINERS="good plain sick off nope")
         self.assertEqual({k.replace("container:", ""): v for k, v in data["checks"].items()},
                          {"nginx": "OK", "good": "OK", "plain": "OK", "sick": "FAIL(unhealthy)", "off": "FAIL(exited)",
@@ -150,16 +171,35 @@ class ProbesTest(unittest.TestCase):
         data = self.run_probe("check_services.sh", fakes=fakes, SERVICES="nginx", CONTAINERS="good")
         self.assertEqual(data["checks"]["container:good"], "FAIL(docker)")
 
+    def test_a_docker_that_hangs_does_not_hide_the_rest(self):
+        for hangs in ("docker", "*inspect*"):  # all of it, or only what is about the containers
+            timeout = f'case "$2 $*" in {hangs}*) return 124 ;; esac; {self.TIMEOUT}'
+            fakes = {"systemctl": '[ "$4" != mariadb ]', "docker": "return 0", "timeout": timeout, "curl": 'echo "200 0.1"'}
+            data = self.run_probe("check_services.sh", fakes=fakes, SERVICES="nginx mariadb", CONTAINERS="web db",
+                                  URLS="https://example.com")
+            self.assertEqual(data["checks"], {"nginx": "OK", "mariadb": "FAIL", "container:web": "FAIL(docker)",
+                                              "container:db": "FAIL(docker)", "https://example.com": "OK"}, hangs)
+
     def test_docker_that_is_down_is_an_error(self):
-        dead = {"docker": "return 1", "systemctl": "return 0"}  # enabled, but not answering
+        dead = {"docker": "return 1", "systemctl": "return 0", "timeout": self.TIMEOUT}  # enabled, but not answering
         self.assertEqual(self.run_probe("docker_status.sh", fakes=dead, code=1), {"error": "Docker does not answer"})
-        off = {"docker": "return 1", "systemctl": "return 1"}  # installed and switched off
+        off = {**dead, "systemctl": "return 1"}  # installed and switched off
         self.assertFalse(self.run_probe("docker_status.sh", fakes=off)["configured"])
+
+    def test_podman_that_may_not_see_its_containers(self):
+        fakes = {"docker": 'case "$*" in --version) echo "podman version 5.8.2" ;; version) echo "Version: 5.8.2" ;; '
+                           '*) echo "cannot set user namespace" >&2; return 125 ;; esac',
+                 "systemctl": '[ "$1" = is-active ]', "timeout": self.TIMEOUT}
+        data = self.run_probe("docker_status.sh", fakes=fakes, code=1)
+        self.assertEqual(data, {"error": "Podman can't get to its containers from the service, the README says how to "
+                                         "let it: cannot set user namespace"})
+        data = self.run_probe("check_services.sh", fakes=fakes, SERVICES="", CONTAINERS="web")
+        self.assertEqual(data["checks"], {"container:web": "FAIL(docker)"})  # and not "missing"
 
     def test_docker_restart_policies(self):
         docker = ("case \"$*\" in info) ;; 'ps -aq') echo a1; echo b2 ;; inspect*) echo '/web always'; echo '/job no' ;; "
                   "ps*) echo '{\"Names\":\"web\"}'; echo '{\"Names\":\"job\"}' ;; stats*) echo '{\"Name\":\"web\"}' ;; esac")
-        data = self.run_probe("docker_status.sh", fakes={"docker": docker})
+        data = self.run_probe("docker_status.sh", fakes={"docker": docker, "timeout": self.TIMEOUT})
         self.assertEqual(data["restart"], {"web": "always", "job": "no"})
         self.assertEqual([c["Names"] for c in data["containers"]], ["web", "job"])
 
@@ -186,6 +226,18 @@ class ProbesTest(unittest.TestCase):
         self.assertEqual([(j["name"], j["cur_banned"], j["bans_24h"]) for j in data["jails"]], [("sshd", 2, 1), ("web", 1, 1)])
         data = self.run_probe("fail2ban_report.sh", fakes={"fail2ban-client": self.fail2ban(log)}, JAIL="sshd nope", code=1)
         self.assertEqual(data, {"error": "fail2ban has no jail called nope"})
+
+    def test_fail2ban_on_the_day_its_log_is_rotated(self):
+        now, before = datetime.now(), datetime.now() - timedelta(days=2)
+        line = "%Y-%m-%d %H:%M:%S,123 fail2ban.actions [9]: NOTICE  [sshd] Ban 192.0.2."
+        for name in ("fail2ban.log.1", "fail2ban.log-20261030"):  # Debian's, and the RHEL family's
+            log = self.fixture("fail2ban.log", now.strftime(line) + "1\n")
+            rotated = self.fixture(name, before.strftime(line) + "2\n" + now.strftime(line) + "3\n")
+            older = self.fixture("fail2ban.log-20261023", now.strftime(line) + "4\n")  # not touched for a week
+            os.utime(older, (before.timestamp(), before.timestamp()))
+            data = self.run_probe("fail2ban_report.sh", fakes={"fail2ban-client": self.fail2ban(log)}, JAIL="sshd")
+            self.assertEqual(data["bans_24h"], 2, name)
+            os.remove(rotated)
 
     def test_fail2ban_that_is_stopped_is_an_error(self):
         data = self.run_probe("fail2ban_report.sh", fakes={"fail2ban-client": "return 255"}, code=1)
@@ -253,8 +305,9 @@ new-tool.noarch                          2.0-1.el9                        appstr
         with open(os.path.join(live, "broken", "fullchain.pem"), "w") as f:
             f.write("not a certificate")
         port = server.server_address[1]
-        urls = f"https://localhost:{port}/x https://127.0.0.1:{port} https://127.0.0.1:1 http://plain.example.com"
-        data = self.run_probe("ssl_check.sh", LE_LIVE=live, URLS=urls)
+        urls = f"https://localhost:{port}/x https://127.0.0.1:{port} https://127.0.0.2:1 http://plain.example.com"
+        data = self.run_probe("ssl_check.sh", LE_LIVE=live, URLS=urls, fakes={"mktemp": "return 1"})
+        self.assertEqual(data["unanswered"], ["127.0.0.2"])
         certs = {c["name"]: c for c in data["certs"]}
         self.assertEqual(set(certs), {"localhost", "broken", "127.0.0.1"})
         self.assertTrue(certs["broken"]["unreadable"])

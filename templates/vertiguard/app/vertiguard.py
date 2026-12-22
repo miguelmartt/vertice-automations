@@ -49,7 +49,7 @@ class Settings:
         messages.set_language(cfg.get_str("LANGUAGE", "en"))
         self.tz = cfg.get_zone(default="UTC")
         self.chat_id = cfg.need_int("TELEGRAM_CHAT_ID")
-        token = cfg.get_str("BOT_TOKEN") or cfg.get_str("ALERTS_BOT_TOKEN")  # ALERTS_BOT_TOKEN: the first release's name
+        token = cfg.get_str("BOT_TOKEN") or cfg.get_str("ALERTS_BOT_TOKEN")  # its name in the first release
         if not token:
             raise config.ConfigError("BOT_TOKEN is not set in the config file")
         self.telegram = Telegram(token)
