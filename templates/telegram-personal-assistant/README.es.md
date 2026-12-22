@@ -10,8 +10,9 @@ Solo librería estándar de Python 3.9+, lo arranca systemd y no abre puertos (e
 
 > 🇬🇧 [English version](README.md)
 
-**Estado:** portado de la versión de n8n el 2026-10-30. Cubierto por tests unitarios; todavía no se ha
-probado contra cuentas reales de Google. Los workflows de n8n siguen en la etiqueta
+**Estado:** portado de la versión de n8n el 2026-10-30. Cubierto por tests unitarios, e instalado y usado
+en AlmaLinux 9 y Debian 12 con dobles de Telegram, Google y Gemini; todavía no se ha probado contra
+cuentas reales de Google. Los workflows de n8n siguen en la etiqueta
 [`n8n-final`](https://github.com/miguelmartt/vertice-automations/tree/n8n-final).
 
 ---
@@ -23,8 +24,10 @@ probado contra cuentas reales de Google. Los workflows de n8n siguen en la etiqu
 | Agenda del día | cada día, 07:30 | Google | Los eventos de hoy y tus huecos libres (de 30 min o más) en horario laboral. |
 | Resumen del correo | cada día, 08:00 | Google + Gemini | El correo de las últimas 24 h agrupado en *requiere respuesta / para tu información / probablemente ruido*. |
 | Resumen de noticias | cada día, 08:00 | Gemini + feeds | Los 5–8 titulares más relevantes de las últimas 24 h de tus feeds RSS/Atom. |
-| Registro de gastos | escribes `12 comida` | Google + hoja de cálculo | Una fila en la pestaña `Expenses`; `/mes` (o `/month`) te da el total del mes por categoría. |
+| Registro de gastos | escribes `12 comida` | Google + hoja de cálculo | Una fila en la pestaña `Expenses`; `/mes` (o `/month`) te da el total del mes por categoría, y `/mes 11` el de otro mes. |
 | Guardar para leer | mandas un enlace | Google + hoja de cálculo + Gemini | La página resumida (resumen, 3 ideas clave y 3 etiquetas), guardada en la pestaña `Reading list`. |
+
+`/deshacer` (o `/undo`) borra el último gasto o enlace que haya guardado, y `/ayuda` dice qué está activo.
 
 Cada función se activa sola cuando sus ajustes están rellenos, así que puedes empezar solo con las
 que quieras. Al arrancar, el journal dice qué funciones están activas y qué le falta a cada una de las
@@ -35,13 +38,14 @@ demás.
 Un proceso con dos hilos:
 
 ```
-hilo del programador                      hilo principal: long polling de Telegram
-────────────────────                      ────────────────────────────────────────
+hilo del programador                      hilo del bot: long polling de Telegram
+────────────────────                      ──────────────────────────────────────
 07:30 agenda    (Calendar)        ─┐      tu mensaje ─▶ solo se atiende a TELEGRAM_CHAT_ID
-08:00 correo    (Gmail + Gemini)  ─┼─▶ Telegram      /mes, /month   ─▶ gastos del mes
-08:00 noticias  (RSS + Gemini)    ─┘                 otro /comando  ─▶ ayuda
-                                                     lleva enlace   ─▶ guardar para leer
-                                                     lo demás       ─▶ gasto (12 comida)
+08:00 correo    (Gmail + Gemini)  ─┼─▶ Telegram      /mes, /month      ─▶ gastos de un mes
+08:00 noticias  (RSS + Gemini)    ─┘                 /deshacer, /undo  ─▶ borrar lo último guardado
+                                                     otro /comando     ─▶ ayuda
+                                                     lleva enlace      ─▶ guardar para leer
+                                                     lo demás          ─▶ gasto (12 comida)
 ```
 
 - **Enrutado.** En la versión de n8n, gastos y guardar para leer eran dos disparadores de Telegram
@@ -50,22 +54,38 @@ hilo del programador                      hilo principal: long polling de Telegr
   detrás de texto con formato) y todo lo demás se lee como un gasto. Por tanto,
   `12 https://example.com` es un enlace, no un gasto. Si un mensaje no lleva importe, el bot te
   explica cómo escribirlo.
-- **Gastos.** `12 comida`, `12€ comida`, `comida 12,50`, `$12 taxi`, `15 usd taxi`: el primer número
-  es el importe; `€`, `eur`, `euros`, `$` o `usd` delante o detrás marcan la moneda (si no,
-  `EXPENSE_CURRENCY`); el resto del texto es la nota y su primera palabra, en minúsculas, la
-  categoría. La fecha es la de hoy en tu zona horaria.
+- **Gastos.** `12 comida`, `12€ comida`, `comida 12,50`, `$12 taxi`, `15 usd taxi`. El importe es el
+  número que lleva la moneda al lado (`€`, `eur`, `euros`, `$`, `usd`, `£`, `gbp` o tu
+  `EXPENSE_CURRENCY`), así que `2 cafés 3€` son 3 €; si ninguno la lleva, es el primer número, en
+  `EXPENSE_CURRENCY`. `1.200` y `1,200` son mil doscientos, y `1.234,56` y `1,234.56` son el mismo
+  importe. El resto del texto es la nota y su primera palabra, en minúsculas, la categoría. La fecha es
+  la de hoy en tu zona horaria.
+- **`/mes`** suma un mes por categoría, cada moneda por su lado: este mes, `/mes 11`, `/mes noviembre`,
+  `/mes 2025-11` o `/mes anterior`. También cuentan las filas que escribas tú en la hoja, con fechas de
+  verdad y con importes como `12,50 €` (uno negativo es una devolución); si hay un importe que no
+  entiende, lo dice en vez de dejarlo fuera sin avisar.
+- **`/deshacer`** vacía la fila del último gasto o enlace, y las anteriores si lo repites (hasta 10,
+  también después de un reinicio). Si has cambiado esa fila desde entonces, no la toca y te avisa.
 - **Resúmenes.** El correo se lee con la búsqueda de Gmail `EMAIL_QUERY` (por defecto, el último día
-  sin promociones ni redes sociales). De los feeds se descartan las entradas de más de 24 h (si no
-  hay ninguna tan reciente, se usan las últimas) y un feed que falle se salta. Si no hay correo o no
-  hay noticias, te llega un mensaje corto de «nada nuevo» y no se llama a Gemini.
-- **Fallos.** Si un resumen falla (Google caído, un token revocado, ningún feed accesible...) te llega
-  un mensaje por Telegram, y otro cuando vuelve a funcionar; nunca uno por cada intento. Si un
-  mensaje tuyo no se puede procesar, el bot te responde con el error.
-- **Reinicios.** El offset de Telegram se guarda en `/var/lib/personal-assistant/state.json`, así que
-  un reinicio nunca procesa dos veces el mismo mensaje (ni apunta dos veces el mismo gasto).
+  sin promociones ni redes sociales). La agenda deja fuera las invitaciones que has rechazado, y los
+  eventos marcados como *disponible* no te quitan huecos libres. De los feeds se descartan las entradas
+  de más de 24 h (si no hay ninguna tan reciente, se usan las últimas) y a Gemini van hasta 40
+  titulares, repartidos por turnos para que un feed con mucho movimiento no deje fuera a los demás. El
+  resumen termina con los feeds que no se han podido leer. Si no hay correo o no hay noticias, te llega
+  un mensaje corto de «nada nuevo» y no se llama a Gemini.
+- **Fallos.** Google, Gemini y los feeds se vuelven a intentar cuando el problema es pasajero. Si aun así
+  un resumen falla (un token revocado, ningún feed accesible...) te llega un mensaje por Telegram, se
+  intenta 4 veces más en las horas siguientes y te llega otro cuando funciona; nunca uno por cada
+  intento. Si un mensaje tuyo no se puede procesar, el bot te responde con el error. Si Google no
+  confirma que ha guardado una fila, no se manda otra vez (podría quedar repetida): el bot te pide que
+  mires la hoja.
+- **Reinicios.** Un reinicio nunca procesa dos veces el mismo mensaje (ni apunta dos veces el mismo
+  gasto), y un resumen cuya hora pasó con el servicio parado (hasta 12 horas antes) se manda al volver.
+  Eso se guarda en `/var/lib/personal-assistant/state.json`.
 - **Las páginas** se descargan por HTTP normal (hasta 2 MB), se quitan scripts y estilos y los
-  primeros 6.000 caracteres de texto van a Gemini. Las páginas que necesitan JavaScript pueden dar
-  poco texto o ninguno; el enlace se guarda igualmente, con el resumen vacío.
+  primeros 20.000 caracteres del artículo (o de la página entera, si no marca dónde está el artículo)
+  van a Gemini. Las páginas que necesitan JavaScript pueden dar poco texto o ninguno; el enlace se
+  guarda igualmente, con el resumen vacío. Lo mismo si falla Gemini.
 
 ## Puesta en marcha
 
@@ -84,6 +104,9 @@ sudo bash install.sh
 Crea el usuario de sistema `personal-assistant`, copia el código a `/opt/personal-assistant`, la
 configuración a `/etc/personal-assistant/personal-assistant.env` (modo 640; si ya existe, no la
 toca) y la unidad de systemd. La primera vez no arranca el servicio.
+
+Los pasos siguientes rellenan ese fichero de configuración, y
+[`--check`](#6-comprobar-y-arrancar) te dice en cualquier momento qué funciona y qué no.
 
 ### 2. Bot de Telegram y chat ID
 
@@ -146,13 +169,30 @@ fila 1:
 Las columnas tienen que ir en ese orden (los nombres de las cabeceras dan igual). Pon el ID de su URL
 (`docs.google.com/spreadsheets/d/TU_ID_DE_HOJA/edit`) en `SPREADSHEET_ID`. Los nombres de las
 pestañas se cambian con `EXPENSES_SHEET` y `READING_SHEET`. Los valores se escriben tal cual (las
-fechas como texto `AAAA-MM-DD`, los importes como números), nunca como fórmulas; `/mes` suma las filas
-cuya fecha empieza por el `AAAA-MM` actual.
+fechas como texto `AAAA-MM-DD`, los importes como números), nunca como fórmulas.
 
-### 6. Arrancar
+### 6. Comprobar y arrancar
 
 ```bash
 sudo nano /etc/personal-assistant/personal-assistant.env   # rellena lo que vayas a usar
+sudo -u personal-assistant python3 /opt/personal-assistant/app/assistant.py --check
+```
+
+`--check` prueba los ajustes y todas las conexiones, sin mandar ni guardar nada: el bot y el chat,
+Gemini, la cuenta de Google, la búsqueda de Gmail, el calendario, las dos pestañas y cada feed. También
+puedes lanzarlo con el servicio en marcha. Por ejemplo (sale en inglés, como los logs):
+
+```
+  ok   Telegram: @my_assistant_bot can write to the chat 123456789
+  ok   Google: the refresh token works
+  ok   Email digest: every day at 08:00; 14 email(s) match EMAIL_QUERY now
+  FAIL Expense logger: the spreadsheet has no tab called 'Expenses'
+  off  News digest: not set: RSS_FEEDS
+```
+
+Cuando no encuentre nada que arreglar:
+
+```bash
 sudo systemctl enable --now personal-assistant
 journalctl -u personal-assistant -f
 ```
@@ -167,7 +207,8 @@ INFO assistant: expense logger: on
 INFO assistant: read-it-later: on
 ```
 
-Después de cambiar la configuración: `sudo systemctl restart personal-assistant`.
+Después de cambiar la configuración: `sudo systemctl restart personal-assistant`. Si un ajuste está mal,
+el servicio se para y no lo sigue intentando: el journal dice cuál es, y `--check` también.
 
 ## Ajustes
 
@@ -177,7 +218,7 @@ Un ajuste vacío que no tiene valor por defecto desactiva su función.
 | Ajuste | Por defecto | Lo usa | Qué es |
 |---|---|---|---|
 | `TELEGRAM_BOT_TOKEN` | (obligatorio) | todo | Token del bot de @BotFather. |
-| `TELEGRAM_CHAT_ID` | (obligatorio) | todo | El único chat al que responde el bot, y adonde van los resúmenes. |
+| `TELEGRAM_CHAT_ID` | (obligatorio) | todo | El único chat al que responde el bot, y adonde van los resúmenes. Es un número. |
 | `LANGUAGE` | `en` | todo | `en` o `es`: mensajes y resúmenes de la IA. |
 | `TIMEZONE` | hora del servidor | todo | Zona horaria de las horas de envío y de las fechas de la hoja, como `Europe/Madrid`. |
 | `GEMINI_API_KEY` | vacío | correo, noticias, guardar para leer | Clave de Google AI Studio. |
@@ -187,7 +228,7 @@ Un ajuste vacío que no tiene valor por defecto desactiva su función.
 | `GOOGLE_REFRESH_TOKEN` | vacío | correo, agenda, gastos, guardar para leer | El que imprime `app/google_auth.py`. |
 | `EMAIL_DIGEST_TIME` | vacío (ejemplo: `08:00`) | correo | Hora de envío, `HH:MM`. |
 | `EMAIL_QUERY` | `newer_than:1d -category:promotions -category:social` | correo | Búsqueda de Gmail de los mensajes a resumir. |
-| `EMAIL_MAX_MESSAGES` | `25` | correo | Máximo de mensajes que lee. |
+| `EMAIL_MAX_MESSAGES` | `25` | correo | Máximo de mensajes que lee (hasta 500). |
 | `CALENDAR_DIGEST_TIME` | vacío (ejemplo: `07:30`) | agenda | Hora de envío, `HH:MM`. |
 | `CALENDAR_ID` | `primary` | agenda | Calendario que lee (`primary` o el ID de los ajustes del calendario). |
 | `CALENDAR_WORK_START` | `09:00` | agenda | Inicio del horario laboral para los huecos libres. |
@@ -210,13 +251,14 @@ Tests unitarios (sin red ni cuentas), desde esta carpeta:
 python3 -m unittest discover -s tests -t .
 ```
 
-Cubren el enrutado de mensajes, la lectura de gastos y los totales del mes, el parseo de RSS/Atom,
-la construcción de los tres resúmenes, la renovación y la caché del token de Google, el texto de las
-páginas de guardar para leer y qué funciones se activan con cada configuración.
+Cubren el enrutado de mensajes, la lectura de gastos y los totales del mes, `/deshacer`, el parseo de
+RSS/Atom, la construcción de los tres resúmenes, el token de Google y qué se vuelve a intentar cuando
+Google falla, el texto de las páginas de guardar para leer, `--check` y qué funciones se activan con
+cada configuración.
 
-En el servidor, con el servicio en marcha, manda al bot `/help`, `12 comida`, `/mes` y un enlace, y
-mira la hoja. Para probar un resumen sin esperar a la mañana, pon su hora un par de minutos más tarde,
-reinicia el servicio y sigue `journalctl -u personal-assistant -f`.
+En el servidor, con el servicio en marcha, manda al bot `/ayuda`, `12 comida`, `/mes`, un enlace y
+`/deshacer`, y mira la hoja. Para probar un resumen sin esperar a la mañana, pon su hora un par de
+minutos más tarde, reinicia el servicio y sigue `journalctl -u personal-assistant -f`.
 
 Para probarlo en tu ordenador, copia la configuración de ejemplo, rellénala y ejecuta
 `STATE_DIRECTORY=. python3 app/assistant.py mi-prueba.env` (Ctrl+C lo para). Para antes el servicio
@@ -228,6 +270,9 @@ del servidor: los mensajes de un bot solo los puede leer un programa.
 git pull
 sudo bash install.sh   # conserva tu configuración y reinicia el servicio si está en marcha
 ```
+
+También te dice qué ajustes trae una versión nueva que tu fichero aún no tiene (todos opcionales) y, si
+el servicio no vuelve a arrancar, te enseña por qué.
 
 ## Cambios respecto a la versión de n8n
 
@@ -252,6 +297,10 @@ sudo bash install.sh   # conserva tu configuración y reinicia el servicio si es
 - Los secretos viven solo en `/etc/personal-assistant/personal-assistant.env` (`640`,
   `root:personal-assistant`).
 - Gmail y Calendar se usan con permisos de solo lectura; Sheets necesita escritura para añadir filas.
+- Los correos, los titulares y las páginas van a Gemini marcados como datos, con la orden de no seguir
+  las instrucciones que lleven dentro. A un modelo se le puede engañar igualmente, así que lee los
+  resúmenes sabiéndolo; lo peor que puede pasar es un resumen equivocado, porque Gemini solo devuelve
+  texto.
 - El servicio corre con su propio usuario sin privilegios y una vista de solo lectura del sistema
   (endurecimiento de systemd en `systemd/personal-assistant.service`).
 

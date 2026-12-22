@@ -20,6 +20,13 @@ class MessagesTest(unittest.TestCase):
         for key in en:
             self.assertEqual(fields(en[key]), fields(es[key]), key)
 
+    def test_the_commands_are_valid_for_telegram(self):
+        for texts in messages.TEXTS.values():
+            for key, text in texts.items():
+                if key.startswith("cmd_"):
+                    self.assertRegex(text, r"^[a-z0-9_]{1,32}$")
+                    self.assertLessEqual(len(texts["desc_" + key[4:]]), 256)
+
     def test_default_is_english(self):
         self.assertEqual(messages.Messages()("error", error="x"), "Something went wrong: x")
 

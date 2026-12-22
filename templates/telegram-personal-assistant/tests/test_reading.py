@@ -1,8 +1,12 @@
 import email.message
+import gzip
+import http.server
 import io
 import os
 import sys
+import threading
 import unittest
+import urllib.error
 from datetime import datetime, timedelta, timezone
 from unittest import mock
 
@@ -10,7 +14,10 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "app"))
 
 import reading  # noqa: E402
 import web  # noqa: E402
+from gemini import GeminiError  # noqa: E402
 from messages import Messages  # noqa: E402
+
+web.RETRY_WAIT = 0  # the tests don't wait
 
 NOW = datetime(2026, 10, 30, 21, 5, 9, 123, tzinfo=timezone(timedelta(hours=1)))
 
@@ -37,6 +44,7 @@ class FakeSheets:
 
     def append(self, sheet, row):
         self.appended.append((sheet, row))
+        return "'Reading list'!A2:D2"
 
 
 class FakeAI:
@@ -53,6 +61,13 @@ class PageTextTest(unittest.TestCase):
         title, text = reading.page_text(PAGE)
         self.assertEqual(title, "An article & more")
         self.assertEqual(text, "Menu Heading First paragraph with a link . Café €5")
+
+    def test_the_article_without_the_menus(self):
+        page = "<nav>{}</nav><main><article>{}</article></main><footer>{}</footer>"
+        _, text = reading.page_text(page.format("menu " * 100, "word " * 200, "legal " * 50))
+        self.assertEqual(text, " ".join(["word"] * 200))
+        _, text = reading.page_text(page.format("menu", "short", "legal"))  # too little: better the whole page
+        self.assertEqual(text, "menu short legal")
 
     def test_text_is_capped(self):
         _, text = reading.page_text("<p>" + "word " * 5000 + "</p>")
@@ -106,6 +121,25 @@ class ReadItLaterTest(unittest.TestCase):
         self.assertEqual(self.sheets.appended[0][1][1:], ["https://example.com/post", "https://example.com/post", ""])
         self.assertTrue(reply.startswith("📑 Saved: https://example.com/post\n\nI couldn't read this page"))
 
+    def test_gemini_does_not_answer(self):
+        def ask(prompt):
+            raise GeminiError("HTTP 503: The model is overloaded")
+
+        self.ai.ask = ask
+        with self.assertLogs("reading", "WARNING"):
+            reply = self.save(lambda url, max_bytes: (PAGE.encode(), "text/html", "utf-8"))
+        self.assertEqual(self.sheets.appended[0][1][1:], ["An article & more", "https://example.com/post", ""])
+        self.assertEqual(reply, "📑 Saved: An article & more\n\nI saved the link without a summary: "
+                                "HTTP 503: The model is overloaded")
+
+    def test_it_can_be_undone(self):
+        undone = []
+        undo = type("Undo", (), {"remember": lambda _, *args: undone.append(args)})()
+        read = reading.ReadItLater(self.sheets, "Reading list", self.ai, Messages(), lambda: NOW,
+                                   lambda url, max_bytes: (PAGE.encode(), "text/html", None), undo)
+        read.save("https://example.com/")
+        self.assertEqual(undone, [("'Reading list'!A2:D2", self.sheets.appended[0][1], "An article & more")])
+
     def test_a_page_without_text(self):
         reply = self.save(lambda url, max_bytes: (b"<html><title>App</title><script>app()</script></html>",
                                                   "text/html", None))
@@ -134,20 +168,66 @@ class FakeResponse(io.BytesIO):
 class FetchTest(unittest.TestCase):
     def test_reads_at_most_the_cap(self):
         response = FakeResponse(b"x" * 100, "text/html; charset=ISO-8859-1")
-        with mock.patch("urllib.request.urlopen", return_value=response) as urlopen:
+        with mock.patch.object(web.opener, "open", return_value=response) as opened:
             body, content_type, charset = web.fetch("https://example.com/", 10)
         self.assertEqual((body, content_type, charset), (b"x" * 10, "text/html", "iso-8859-1"))
-        self.assertEqual(urlopen.call_args[0][0].get_header("User-agent"), web.USER_AGENT)
+        self.assertEqual(opened.call_args[0][0].get_header("User-agent"), web.USER_AGENT)
 
     def test_only_http_urls(self):
-        for url in ("file:///etc/passwd", "ftp://example.com/x", "example.com"):
+        for url in ("file:///etc/passwd", "ftp://example.com/x", "example.com", "http://[::1/",
+                    "http://example.com:x/"):
             with self.assertRaises(web.FetchError):
                 web.fetch(url, 10)
 
     def test_errors_become_fetch_errors(self):
-        with mock.patch("urllib.request.urlopen", side_effect=TimeoutError("timed out")):
-            with self.assertRaises(web.FetchError):
+        with mock.patch.object(web.opener, "open", side_effect=TimeoutError("timed out")) as opened:
+            with self.assertRaisesRegex(web.FetchError, "timed out"):
                 web.fetch("https://example.com/", 10)
+        self.assertEqual(opened.call_count, 2)
+
+    def test_a_hiccup_is_tried_once_more(self):
+        def failed(code):
+            return urllib.error.HTTPError("https://example.com/", code, "error", {}, io.BytesIO())
+
+        for problem in (TimeoutError("timed out"), failed(503)):
+            answers = [problem, FakeResponse(b"x", "text/html")]
+            with mock.patch.object(web.opener, "open", side_effect=answers):
+                self.assertEqual(web.fetch("https://example.com/", 10)[0], b"x")
+        with mock.patch.object(web.opener, "open", side_effect=[failed(404)]):
+            with self.assertRaisesRegex(web.FetchError, "HTTP 404"):
+                web.fetch("https://example.com/", 10)
+
+    def test_redirects(self):
+        """For real, in this computer: Python only follows a 308 on its own since 3.11."""
+        class Site(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                code = int(self.path.strip("/") or 200)
+                self.send_response(code)
+                if code != 200:
+                    self.send_header("Location", "/")
+                self.end_headers()
+                self.wfile.write(b"the page")
+
+            def log_message(self, *args):
+                pass
+
+        with http.server.HTTPServer(("127.0.0.1", 0), Site) as server:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            for code in (301, 302, 307, 308):
+                self.assertEqual(web.fetch(f"http://127.0.0.1:{server.server_port}/{code}", 100)[0], b"the page")
+            server.shutdown()
+
+    def test_compressed_without_being_asked_to(self):
+        response = FakeResponse(gzip.compress(b"x" * 100_000), "text/xml")
+        with mock.patch.object(web.opener, "open", return_value=response):
+            self.assertEqual(web.fetch("https://example.com/", 5000)[0], b"x" * 5000)
+
+    def test_links_with_accents(self):
+        for url, expected in (("https://es.wikipedia.org/wiki/España?q=año nuevo#ñ",
+                               "https://es.wikipedia.org/wiki/Espa%C3%B1a?q=a%C3%B1o%20nuevo#%C3%B1"),
+                              ("https://cañas.example:8080/a%20b", "https://xn--caas-hqa.example:8080/a%20b"),
+                              ("https://example.com/a?b=1&c=(d)", "https://example.com/a?b=1&c=(d)")):
+            self.assertEqual(web.ascii_url(url), expected)
 
 
 if __name__ == "__main__":

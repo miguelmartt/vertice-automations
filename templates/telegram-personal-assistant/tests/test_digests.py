@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "app"))
 
 import digests  # noqa: E402
+import google  # noqa: E402
 from messages import Messages  # noqa: E402
 
 MADRID = timezone(timedelta(hours=1))  # a fixed offset: the tests must not depend on the tz database
@@ -22,6 +23,8 @@ class FakeGoogle:
     def get(self, url, params=None):
         self.calls.append((url, dict(params or {})))
         answer = self.answers[url]
+        if isinstance(answer, Exception):
+            raise answer
         return answer.pop(0) if isinstance(answer, list) else answer
 
 
@@ -57,6 +60,15 @@ class EmailDigestTest(unittest.TestCase):
         self.assertIn("Write it in English.", prompt)
         self.assertIn("1. From: Ana <ana@example.com>\n   Subject: Invoice\n   Preview: Hi, it's attached\n\n"
                       "2. From: (unknown sender)\n   Subject: (no subject)\n   Preview: ", prompt)
+
+    def test_an_email_deleted_in_the_meantime(self):
+        fake, ai = self.google(), FakeAI()
+        fake.answers[digests.GMAIL + "/b2"] = google.GoogleError("not found", 404)
+        digests.email_digest(fake, ai, Messages("en"), "newer_than:1d", 25)
+        self.assertNotIn("2. From:", ai.prompts[0])
+        fake.answers[digests.GMAIL + "/b2"] = google.GoogleError("forbidden", 403)
+        with self.assertRaises(google.GoogleError):
+            digests.email_digest(fake, ai, Messages("en"), "newer_than:1d", 25)
 
     def test_no_mail_skips_gemini(self):
         ai = FakeAI()
@@ -119,6 +131,19 @@ class AgendaTest(unittest.TestCase):
         ]
         text = digests.agenda(items, NOW, Messages("en"))
         self.assertTrue(text.endswith("🟢 Free slots (09:00–19:00): 12:00–19:00"))
+
+    def test_what_does_not_make_me_busy(self):
+        declined = event("Declined", "2026-10-30T09:00:00+01:00", "2026-10-30T12:00:00+01:00")
+        declined["attendees"] = [{"email": "boss@example.com", "responseStatus": "accepted"},
+                                 {"email": "me@example.com", "self": True, "responseStatus": "declined"}]
+        reminder = event("Reminder", "2026-10-30T12:00:00+01:00", "2026-10-30T14:00:00+01:00")
+        reminder["transparency"] = "transparent"
+        meeting = event("Meeting", "2026-10-30T16:00:00+01:00", "2026-10-30T17:00:00+01:00")
+        meeting["attendees"] = [{"self": True, "responseStatus": "accepted"}]
+        text = digests.agenda([declined, reminder, meeting], NOW, Messages("en"))
+        self.assertNotIn("Declined", text)
+        self.assertIn("You have 2 event(s)", text)
+        self.assertTrue(text.endswith("09:00–16:00, 17:00–19:00"), text)
 
     def test_no_events(self):
         self.assertEqual(digests.agenda([], NOW, Messages("en")),

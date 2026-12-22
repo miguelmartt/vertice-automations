@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -16,6 +17,7 @@ import google  # noqa: E402
 import google_auth  # noqa: E402
 
 API = "https://www.googleapis.com/calendar/v3/calendars/primary/events"
+google.WAITS = (0, 0)  # the tests don't wait
 
 
 class FakeResponse(io.BytesIO):
@@ -119,13 +121,43 @@ class GoogleTest(unittest.TestCase):
         with self.assertRaises(google.GoogleError) as ctx:
             self.run_with(fake, lambda: self.api.get(API))
         self.assertIn("HTTP 400 invalid_grant: Token has been expired or revoked.", str(ctx.exception))
+        self.assertIn("Get a new refresh token with google_auth.py", str(ctx.exception))
         self.assertNotIn("REFRESH_TOKEN", str(ctx.exception))
 
     def test_network_errors(self):
-        fake = FakeUrlopen(urllib.error.URLError("Name or service not known"))
-        with self.assertRaises(google.GoogleError) as ctx:
+        fake = FakeUrlopen(*[urllib.error.URLError("Name or service not known")] * 3)
+        with self.assertRaises(google.GoogleError) as ctx, self.assertLogs("google", "WARNING"):
             self.run_with(fake, lambda: self.api.get(API))
         self.assertEqual(str(ctx.exception), "oauth2.googleapis.com/token: Name or service not known")
+        self.assertFalse(ctx.exception.maybe)
+
+    def test_a_temporary_problem_is_tried_again(self):
+        for problem in (http_error(API, 503, {}), http_error(API, 429, {}), urllib.error.URLError("refused"),
+                        TimeoutError("timed out"), http.client.IncompleteRead(b"")):
+            fake = FakeUrlopen(token(), problem, {"items": [1]})
+            api = google.Google("ID", "SECRET", "REFRESH")
+            with self.assertLogs("google", "WARNING"):
+                self.assertEqual(self.run_with(fake, lambda: api.get(API)), {"items": [1]}, problem)
+
+    def test_a_refusal_is_not_tried_again(self):
+        fake = FakeUrlopen(token(), http_error(API, 403, {}))
+        with self.assertRaises(google.GoogleError):
+            self.run_with(fake, lambda: self.api.get(API))
+        self.assertEqual(fake.answers, [])
+
+    def test_a_row_is_never_added_twice(self):
+        """Only what Google can't have done is tried again."""
+        for problem in (http_error(API, 429, {}), urllib.error.URLError("refused")):
+            fake = FakeUrlopen(token(), problem, {"updates": {}})
+            api = google.Google("ID", "SECRET", "REFRESH")
+            with self.assertLogs("google", "WARNING"):
+                self.run_with(fake, lambda: api.post(API, {}))
+        for problem in (http_error(API, 503, {}), TimeoutError("timed out"), http.client.RemoteDisconnected("closed")):
+            fake = FakeUrlopen(token(), problem)
+            api = google.Google("ID", "SECRET", "REFRESH")
+            with self.assertRaises(google.GoogleError) as ctx:
+                self.run_with(fake, lambda: api.post(API, {}))
+            self.assertTrue(ctx.exception.maybe)
 
     def test_post_sends_json(self):
         fake = FakeUrlopen(token(), {"updates": {}})
@@ -143,18 +175,21 @@ class GoogleTest(unittest.TestCase):
 
 class SheetsTest(unittest.TestCase):
     def test_append_and_read(self):
-        fake = FakeUrlopen(token(), {}, {"values": [["Date", "Title"], ["2026-10-30", "x"]]})
+        fake = FakeUrlopen(token(), {"updates": {"updatedRange": "'Reading list'!A2:D2"}},
+                           {"values": [["Date", "Title"], ["2026-10-30", "x"]]}, {})
         sheets = google.Sheets(google.Google("ID", "SECRET", "REFRESH"), "SPREADSHEET_ID")
         with mock.patch("urllib.request.urlopen", fake):
-            sheets.append("Reading list", ["2026-10-30", "=1+1"])
+            where = sheets.append("Reading list", ["2026-10-30", "=1+1"])
             rows = sheets.rows("Bob's")
-        append, read = fake.requests[1:]
+            sheets.clear(where)
+        append, read, clear = fake.requests[1:]
         base = google.SHEETS_API + "SPREADSHEET_ID/values/"
         self.assertEqual(append.full_url, base + "%27Reading%20list%27:append"
                                                  "?valueInputOption=RAW&insertDataOption=INSERT_ROWS")
         self.assertEqual(json.loads(append.data), {"values": [["2026-10-30", "=1+1"]]})
         self.assertTrue(read.full_url.startswith(base + "%27Bob%27%27s%27?valueRenderOption=UNFORMATTED_VALUE"))
         self.assertEqual(rows, [["Date", "Title"], ["2026-10-30", "x"]])
+        self.assertEqual((clear.full_url, clear.get_method()), (base + "%27Reading%20list%27%21A2%3AD2:clear", "POST"))
 
     def test_empty_tab(self):
         fake = FakeUrlopen(token(), {"range": "Expenses!A1:Z1000"})

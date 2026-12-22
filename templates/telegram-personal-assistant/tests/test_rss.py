@@ -98,6 +98,24 @@ class ParseTest(unittest.TestCase):
         self.assertEqual((item.title, item.link), ("RDF item", "https://example.net/a"))
         self.assertEqual(item.date, datetime(2026, 10, 30, 5, 0, tzinfo=timezone.utc))
 
+    def test_html_entities(self):
+        """XML does not know them, but there are feeds with them, with and without declaring them."""
+        feed = b"<rss><item><title>Caf&eacute;&nbsp;5&euro; &amp; more &unknown;</title></item></rss>"
+        with self.assertRaises(rss.FeedError):
+            rss.parse(feed)
+        feed = feed.replace(b" &unknown;", b"")
+        declared = b'<!DOCTYPE rss [<!ENTITY nbsp "&#160;"><!ENTITY eacute "&#233;">]>' + feed
+        for data in (feed, declared, b'<!DOCTYPE rss PUBLIC "x" "http://example.com/rss.dtd">' + feed):
+            self.assertEqual(rss.parse(data)[0].title, "Café 5€ & more")
+
+    def test_entities_that_multiply(self):
+        """A few lines that would take gigabytes of memory."""
+        bomb = b'<!DOCTYPE rss [<!ENTITY a "' + b"x" * 1000 + b'">' + b"".join(
+            b'<!ENTITY a%d "%s">' % (i, b"&a%s;" % (str(i - 1).encode() if i else b"") * 10) for i in range(9)
+        ) + b"]><rss><channel><item><title>&a8;</title></item></channel></rss>"
+        with self.assertRaises(rss.FeedError):
+            rss.parse(bomb)
+
     def test_not_a_feed(self):
         with self.assertRaises(rss.FeedError):
             rss.parse(b"<html><body>Not found</body>")
@@ -110,23 +128,32 @@ class ParseTest(unittest.TestCase):
 
 class CompileTest(unittest.TestCase):
     def test_keeps_the_last_24_hours(self):
-        text = rss.compile_items(rss.parse(RSS2) + rss.parse(ATOM), NOW)
+        text = rss.compile_items([rss.parse(RSS2), rss.parse(ATOM)], NOW)
         self.assertEqual(text, "1. First story\n   Some bold text & more\n   https://example.com/1\n\n"
                                "2. Tom & Jerry\n   A short summary\n   https://example.org/posts/1")
 
     def test_everything_when_nothing_is_recent(self):
-        text = rss.compile_items(rss.parse(RSS2), NOW + timedelta(days=30))
+        text = rss.compile_items([rss.parse(RSS2)], NOW + timedelta(days=30))
         self.assertIn("1. First story", text)
         self.assertIn("2. Old story", text)
 
     def test_at_most_40_items_and_short_snippets(self):
         items = [rss.Item("", f"https://example.com/{i}", NOW, "x" * 500) for i in range(50)]
-        lines = rss.compile_items(items, NOW).split("\n\n")
+        lines = rss.compile_items([items], NOW).split("\n\n")
         self.assertEqual(len(lines), 40)
         self.assertEqual(lines[0], "1. (no title)\n   " + "x" * 160 + "\n   https://example.com/0")
 
+    def test_the_feeds_take_turns_newest_first(self):
+        busy = [rss.Item(f"busy {i}", f"https://busy.example/{i}", NOW - timedelta(minutes=60 - i), "")
+                for i in range(60)]
+        quiet = [rss.Item("quiet", "https://quiet.example/", NOW - timedelta(hours=20), ""),
+                 rss.Item("in both", "https://busy.example/59", NOW, "")]
+        titles = [item.split("\n")[0] for item in rss.compile_items([busy, quiet], NOW).split("\n\n")]
+        self.assertEqual(titles[:4], ["1. in both", "2. busy 58", "3. quiet", "4. busy 57"])
+        self.assertEqual(len(titles), 40)
+
     def test_no_items(self):
-        self.assertEqual(rss.compile_items([], NOW), "")
+        self.assertEqual(rss.compile_items([[], []], NOW), "")
 
 
 class NewsDigestTest(unittest.TestCase):
@@ -147,11 +174,12 @@ class NewsDigestTest(unittest.TestCase):
         self.assertIn("1. First story", ai.prompts[0])
 
     def test_a_broken_feed_is_skipped(self):
-        feeds = {"https://example.com/feed": RSS2, "https://example.org/down": web.FetchError("HTTP 503"),
+        feeds = {"https://example.com/feed": RSS2, "https://example.org/down?key=SECRET": web.FetchError("HTTP 503"),
                  "https://example.net/html": b"<html>"}
         with self.assertLogs("digests", "WARNING") as logs:
             text = digests.news_digest(list(feeds), FakeAI(), Messages(), NOW, self.fetch(feeds))
-        self.assertEqual(text, "📰 News digest\n\nthe digest")
+        self.assertEqual(text, "📰 News digest\n\nthe digest\n\n"
+                               "⚠️ Could not be read: example.org/down, example.net/html")
         self.assertEqual(len(logs.records), 2)
 
     def test_fails_when_no_feed_can_be_read(self):

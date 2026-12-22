@@ -56,7 +56,12 @@ class Gemini:
 
     def ask(self, prompt, system=None):
         """One question, one plain-text answer."""
-        return answer_text(self.generate([{"role": "user", "parts": [{"text": prompt}]}], system=system))
+        response = self.generate([{"role": "user", "parts": [{"text": prompt}]}], system=system)
+        text = answer_text(response)
+        if not text:  # it ran out of room while thinking, for example
+            reason = response["candidates"][0].get("finishReason", "no reason given")
+            raise GeminiError(f"Gemini gave an empty answer ({reason})")
+        return text
 
     def model_name(self):
         """The model's full name, for --check: Google knows the key and the model. It does not use the quota."""

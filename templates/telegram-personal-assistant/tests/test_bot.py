@@ -4,6 +4,7 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "app"))
 
+import google  # noqa: E402
 import telegram  # noqa: E402
 from bot import Bot, clean_url, find_url, route  # noqa: E402
 from messages import Messages  # noqa: E402
@@ -11,25 +12,11 @@ from messages import Messages  # noqa: E402
 CHAT = "YOUR_CHAT_ID"
 
 
-class FakeStop:
-    def __init__(self):
-        self.flag = False
-        self.waits = []
-
-    def is_set(self):
-        return self.flag
-
-    def wait(self, seconds):
-        self.waits.append(seconds)
-
-
 class FakeTelegram:
-    def __init__(self, batches=(), stop=None):
+    def __init__(self, updates=()):
         self.sent = []
         self.calls = []
-        self.offsets = []
-        self.batches = list(batches)
-        self.stop = stop
+        self.pending = updates
 
     def send_long(self, chat_id, text):
         self.sent.append((chat_id, text))
@@ -37,15 +24,10 @@ class FakeTelegram:
     def call(self, method, params=None):
         self.calls.append((method, params))
 
-    def updates(self, offset, timeout=50, allowed=("message", "callback_query")):
-        self.offsets.append(offset)
-        if not self.batches:
-            self.stop.flag = True
-            return []
-        batch = self.batches.pop(0)
-        if isinstance(batch, Exception):
-            raise batch
-        return batch
+    def listen(self, handle, stop, state=None, allowed=()):
+        self.listening = (stop, state, allowed)
+        for update in self.pending:
+            handle(update)
 
 
 class FakeExpenses:
@@ -56,8 +38,8 @@ class FakeExpenses:
         self.logged.append(text)
         return "logged " + text if text[0].isdigit() else None
 
-    def month(self):
-        return "month summary"
+    def month(self, which=""):
+        return "month summary" + (" of " + which if which else "")
 
 
 class FakeReading:
@@ -69,9 +51,9 @@ class FakeReading:
         return "saved " + url
 
 
-class FakeStore(dict):
-    def set(self, key, value):
-        self[key] = value
+class FakeUndo:
+    def undo(self):
+        return "undone"
 
 
 def message(text, chat=CHAT, **extra):
@@ -84,8 +66,12 @@ class RouteTest(unittest.TestCase):
             self.assertEqual(route(text), "month", text)
 
     def test_other_commands_get_help(self):
-        for text in ("/start", "/help", "/mesa", "/foo bar"):
+        for text in ("/start", "/help", "/mesa", "/foo bar", "/"):
             self.assertEqual(route(text), "help", text)
+
+    def test_undo(self):
+        for text in ("/undo", "/deshacer", "/Undo@my_assistant_bot"):
+            self.assertEqual(route(text), "undo", text)
 
     def test_a_command_wins_over_a_link(self):
         self.assertEqual(route("/mes https://example.com", "https://example.com"), "month")
@@ -128,7 +114,8 @@ class BotTest(unittest.TestCase):
         self.tg = FakeTelegram()
         self.expenses = FakeExpenses() if expenses else None
         self.reading = FakeReading() if reading else None
-        return Bot(self.tg, CHAT, Messages(language), self.expenses, self.reading, daily)
+        undo = FakeUndo() if expenses or reading else None
+        return Bot(self.tg, CHAT, Messages(language), self.expenses, self.reading, daily, undo=undo)
 
     def replies(self):
         return [text for _, text in self.tg.sent]
@@ -161,7 +148,14 @@ class BotTest(unittest.TestCase):
     def test_month(self):
         bot = self.make()
         bot.handle(message("/mes"))
-        self.assertEqual(self.replies(), ["month summary"])
+        bot.handle(message("/month  november 2025"))
+        self.assertEqual(self.replies(), ["month summary", "month summary of november 2025"])
+
+    def test_undo(self):
+        self.make().handle(message("/undo"))
+        self.assertEqual(self.replies(), ["undone"])
+        self.make(expenses=False, reading=False).handle(message("/undo"))
+        self.assertEqual(self.replies(), ["There is nothing to undo."])
 
     def test_unreadable_expense_hints_at_links(self):
         bot = self.make()
@@ -210,30 +204,45 @@ class BotTest(unittest.TestCase):
             bot.handle(message("12 lunch"))
         self.assertEqual(self.replies(), ["Something went wrong: Sheets is down"])
 
+    def test_an_expense_that_may_have_been_saved(self):
+        bot = self.make()
+
+        def lost(text):
+            raise google.GoogleError("sheets.googleapis.com: timed out", temporary=True, maybe=True)
+
+        self.expenses.log = lost
+        with self.assertLogs("bot", "ERROR"):
+            bot.handle(message("12 lunch"))
+        self.assertIn("I don't know whether it was saved", self.replies()[0])
+
 
 class PollTest(unittest.TestCase):
-    def test_saves_the_offset_and_resumes_from_it(self):
-        stop = FakeStop()
-        updates = [
+    def test_listens_from_its_place(self):
+        """The loop itself is Telegram.listen, tested in VertiGuard's test_shared.py."""
+        tg = FakeTelegram([
             {"update_id": 7, "message": message("12 lunch")},
             {"update_id": 8, "edited_message": message("13 lunch")},
             {"update_id": 9, "message": message("12 taxi", chat="SOMEONE_ELSE")},
-        ]
-        tg = FakeTelegram([updates], stop)
-        store = FakeStore(telegram_offset=7)
-        expenses = FakeExpenses()
+        ])
+        expenses, stop, store = FakeExpenses(), object(), object()
         Bot(tg, CHAT, Messages(), expenses, store=store).poll(stop)
-        self.assertEqual(tg.offsets, [7, 10])
-        self.assertEqual(store["telegram_offset"], 10)
+        self.assertEqual(tg.listening, (stop, store, ("message",)))
         self.assertEqual(expenses.logged, ["12 lunch"])
 
-    def test_telegram_errors_wait_and_retry(self):
-        stop = FakeStop()
-        tg = FakeTelegram([telegram.TelegramError("getUpdates: timed out")], stop)
+    def test_the_command_list_has_what_is_on(self):
+        for bot, expected in ((Bot(FakeTelegram(), CHAT, Messages("es"), FakeExpenses(), undo=FakeUndo()),
+                               ["mes", "deshacer", "ayuda"]),
+                              (Bot(FakeTelegram(), CHAT, Messages("en")), ["help"])):
+            bot.setup()
+            (method, params), = bot.telegram.calls
+            self.assertEqual((method, [c["command"] for c in params["commands"]]), ("setMyCommands", expected))
+
+        def refused(method, params=None):
+            raise telegram.TelegramError("setMyCommands: timed out")
+
+        bot.telegram.call = refused
         with self.assertLogs("bot", "WARNING"):
-            Bot(tg, CHAT, Messages()).poll(stop)
-        self.assertEqual(stop.waits, [15])
-        self.assertEqual(tg.offsets, [0, 0])
+            bot.poll(None)
 
 
 if __name__ == "__main__":
