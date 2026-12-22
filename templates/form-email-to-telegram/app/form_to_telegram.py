@@ -19,7 +19,7 @@ import threading
 import check
 import config
 import messages
-from inbox import ForwardError, Inbox, describe, senders, signers
+from inbox import ForwardError, Inbox, auth_results, describe, senders, signers
 from messages import t
 from telegram import Telegram, TelegramError
 
@@ -106,6 +106,7 @@ def build(cfg):
         cfg.need("IMAP_PASSWORD"), folder=cfg.get_str("IMAP_FOLDER", "INBOX"), subject=cfg.get_str("SUBJECT_KEYWORD"),
         fields=cfg.get_list("FIELDS"), message_start=cfg.get_str("MESSAGE_START"),
         message_end=cfg.get_str("MESSAGE_END"), site=cfg.get_str("SITE_NAME"), sender=sender, dkim_domain=dkim,
+        checked_by=cfg.get_str("DKIM_CHECKED_BY"),
     )
     return Watcher(inbox, Telegram(cfg.need("BOT_TOKEN")), cfg.need_int("TELEGRAM_CHAT_ID"),
                    every=cfg.get_int("CHECK_EVERY_SECONDS", 60, 1),
@@ -156,24 +157,31 @@ def last_email(box, headers, msg):
         raise check.Off("there is none with that subject yet: send yourself a test through the form and check again")
     reason = box.not_from_site(headers)
     if reason == "sender":
-        raise RuntimeError(f"it comes from {', '.join(senders(headers)) or 'nobody'}, not from FORM_FROM ({box.sender}), "
-                           "so it would not be forwarded")
+        raise RuntimeError(f"it comes from {', '.join(senders(headers)) or 'nobody'}, not from FORM_FROM "
+                           f"({box.sender}), so it would not be forwarded")
+    signed, checked_by = ", ".join(signers(headers)), auth_results(headers)[0]
+    if reason and box.dkim_domain in signers(headers):
+        raise RuntimeError(f"it would not be forwarded: the one who says that its signature is valid is "
+                           f"{checked_by or 'a server without a name'}, not DKIM_CHECKED_BY ({box.checked_by})")
     if reason:
-        signed = ", ".join(signers(headers))
-        raise RuntimeError(f"it would not be forwarded: the signature is of {signed}, not of {box.dkim_domain}. If that is "
-                           "who sends your website's emails, put it in DKIM_DOMAIN" if signed else
-                           "it would not be forwarded: your mail server does not say that it has a valid DKIM signature "
-                           "(see Checking the sender in the README)")
+        raise RuntimeError("it would not be forwarded: " + (
+            f"the signature is of {signed}, not of {box.dkim_domain}. If that is who sends your website's emails, put it "
+            "in DKIM_DOMAIN" if signed else
+            "your mail server does not say that it has a valid DKIM signature (see Checking the sender in the README)"))
     if msg is None:
         return "it comes from your website, but it is too big: you would only get a notice"
     found, message, _ = box.read(msg)
-    parts = [f"fields found: {', '.join(found) or 'none'}"] if box.fields else []
+    signature = f", signed by {box.dkim_domain} according to {checked_by or 'your server'}" if box.dkim_domain else ""
+    if box.fields and not found:
+        return (f"it would be forwarded{signature}, but as it is, the subject and the text: none of the FIELDS "
+                f"({', '.join(box.fields)}) has anything there")
+    parts = [f"fields found: {', '.join(found)}"] if box.fields else []
     missing = [label for label in box.fields if label not in found]
     if missing:
         parts.append(f"empty or not there: {', '.join(missing)}")
     if box.message_start:
         parts.append("the message too" if message else f"no message: no text after {box.message_start!r}")
-    return "it would be forwarded" + "".join("; " + part for part in parts)
+    return f"it would be forwarded{signature}" + "".join("; " + part for part in parts)
 
 
 def main(argv=None):

@@ -28,7 +28,9 @@ FAILED = "$FormFailed"  # IMAP keyword on the emails that were not forwarded
 MAX_PER_CHECK = 10
 MAX_SIZE = 5 * 1024 * 1024  # bigger emails are not downloaded
 MAX_HEADER = 65536  # bytes of the From, Subject and Authentication-Results headers that are read
-MAX_TEXT = 65536  # characters of the body that are looked at
+MAX_RESULTS = 4096  # characters of an Authentication-Results header that are looked at
+MAX_PART = 1024 * 1024  # bytes of the body that are decoded: its HTML may bring the logo inside, before the data
+MAX_TEXT = 65536  # characters of the body that are looked at, without the tags
 MAX_FALLBACK_BODY = 1500
 MAX_SUBJECT = 100
 MAX_NAMES = 5  # attachments whose name is shown
@@ -38,9 +40,7 @@ HEADERS = f"(RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT AUTHENTICATION-RE
 TAG = re.compile(r"<[^<>]*>")
 BLOCK_START = re.compile(r"<(style|script|head)\b", re.I)
 BLOCK_END = {name: re.compile(r"</" + name + r"\s*>", re.I) for name in ("style", "script", "head")}
-COMMENT = re.compile(r"\([^()]*\)")
-DKIM_PASS = re.compile(r"\s*dkim\s*=\s*pass\b")
-SIGNER = re.compile(r"\bheader\.(?:d\s*=\s*|i\s*=\s*[^\s;@]*@)\"?([a-z0-9.-]+)")
+DOMAIN = re.compile(r"[a-z0-9.@_-]*")
 SIZE = re.compile(rb"RFC822\.SIZE ([0-9]{1,15})")
 
 
@@ -50,7 +50,7 @@ class ForwardError(Exception):
 
 class Inbox:
     def __init__(self, host, port, user, password, folder="INBOX", subject="", fields=(),
-                 message_start="", message_end="", site="", sender="", dkim_domain=""):
+                 message_start="", message_end="", site="", sender="", dkim_domain="", checked_by=""):
         self.host, self.port, self.user, self.password, self.folder = host, port, user, password, folder
         self.subject = subject
         self.fields = [label for label in (name.strip().rstrip(":").strip() for name in fields) if label]
@@ -59,6 +59,8 @@ class Inbox:
         self.site = site
         self.sender = sender.lower()  # empty = any sender
         self.dkim_domain = dkim_domain.lower()  # empty = no DKIM check
+        self.checked_by = checked_by.lower()  # the server whose word counts for that; empty = any
+        self.keywords = True  # whether the server keeps keywords
         # The emails that are done with but still come up in the search, by UID: the server would not mark
         # them, or they only looked like form emails. With them, the flags to try again: the connection
         # went down before marking them. Without this, they would be sent on every check.
@@ -92,7 +94,7 @@ class Inbox:
         # Only the longest piece of it without accents, which would need a charset that not every server
         # takes: handle() looks for the whole of it. If there is none, by the sender.
         for where, what in (("SUBJECT", self.subject), ("FROM", self.sender)):
-            piece = max((p.strip() for p in re.findall(r"[ !#-\[\]-~]+", what)), key=len, default="")
+            piece = plain_words(what)
             if len(piece) > 2:
                 criteria += (where, f'"{piece}"')
                 break
@@ -113,7 +115,10 @@ class Inbox:
             validity = imap.response("UIDVALIDITY")[1]
             if validity != self.validity:  # the server has numbered the emails again
                 self.done, self.validity = {}, validity
-            uids = self.search(imap, "UNSEEN", "UNKEYWORD", FAILED)
+            # A server that says that it does not keep keywords may take one all the same, and forget it.
+            kept = imap.response("PERMANENTFLAGS")[1][-1]
+            self.keywords = kept is None or b"\\*" in kept or FAILED.encode() in kept
+            uids = self.search(imap, "UNSEEN", *(("UNKEYWORD", FAILED) if self.keywords else ()))
             self.done = {uid: self.done[uid] for uid in uids if uid in self.done}
             for uid, flags in list(self.done.items()):
                 if flags:
@@ -204,7 +209,7 @@ class Inbox:
         """Gives an email that is done with the first of these flags that the server takes, so the search
         leaves it out. If the connection goes down here, the next check marks it, and does not send it again."""
         self.done[uid] = flags
-        if not any(store(imap, uid, flag) for flag in flags):
+        if not any(store(imap, uid, flag) for flag in flags if flag != FAILED or self.keywords):
             log.warning("The server does not let me mark an email: it will be sent again if the service restarts")
         self.done[uid] = ()
 
@@ -212,12 +217,12 @@ class Inbox:
         """Why the email does not pass for one from the website ("" if it does)."""
         if self.sender and senders(headers) != [self.sender]:
             return "sender"
-        if self.dkim_domain and not dkim_pass(headers, self.dkim_domain):
+        if self.dkim_domain and self.dkim_domain not in signers(headers, self.checked_by):
             return "DKIM"
         return ""
 
     def summary(self, msg):
-        """The configured fields and the message. If none is found, the subject and the body as they are."""
+        """The configured fields and the message. If they are not there, the subject and the body as they are."""
         found, message, text = self.read(msg)
         title = t("title_site", site=self.site) if self.site else t("title")
         if found or message:
@@ -238,14 +243,30 @@ class Inbox:
         return out + end
 
     def read(self, msg):
-        """({label: value} of the fields that are there, the message, the whole text) of an email."""
-        text = body_text(msg)
-        lines = [line.replace("\xa0", " ").strip() for line in text.splitlines()]
-        lines = [line for line in lines if line]
+        """({label: value} of the fields that are there, the message, the whole text) of an email. If its plain
+        text has none of the fields, its HTML may: some websites only leave a hint in the first one.
+        Without any of the fields there is no message either: only the whole text says who wrote it."""
+        texts = []
+        for kind in ("plain", "html"):
+            texts.append(body_text(msg, kind))
+            found, message = self.take(texts[-1])
+            if found or (message and not self.fields):
+                return found, message, texts[-1]
+        return {}, "", next((text for text in texts if text.strip()), "")
+
+    def take(self, text):
+        lines = []
+        for line in text.splitlines():
+            line = line.replace("\xa0", " ").strip()
+            if lines and (line == ":" or line.startswith(": ")):
+                lines[-1] += line  # <b>Name</b>: Ana
+            elif line:
+                lines.append(line)
+        message, others = split_message(lines, self.message_start, self.message_end)
         labels = [*self.fields, self.message_start.rstrip(": "), self.message_end.rstrip(": ")]
-        found = {label: field(lines, label, labels) for label in self.fields}
-        message = between(lines, self.message_start, self.message_end) if self.message_start else ""
-        return {label: value for label, value in found.items() if value}, message, text
+        # Outside of the message first: "Email: ..." may be something that the visitor has written in it.
+        found = {label: field(others, label, labels) or field(lines, label, labels) for label in self.fields}
+        return {label: value for label, value in found.items() if value}, message
 
     def look(self):
         """For --check, with the folder open read-only: how many emails are waiting, and the headers and the
@@ -276,6 +297,18 @@ def folder_name(name):
     if len(name) > 1 and name[0] == name[-1] == '"':
         return name
     return '"' + name.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def plain_words(text):
+    """The longest run of whole words that a search can carry as they are: ASCII, without quotes or backslashes.
+    Whole, because some servers (Gmail) look for words, and nothing has the word "n" of "Petición"."""
+    runs = [[]]
+    for word in text.split():
+        if word.isascii() and word.isprintable() and '"' not in word and "\\" not in word:
+            runs[-1].append(word)
+        else:
+            runs.append([])
+    return max((" ".join(run) for run in runs), key=len)
 
 
 def same(text):
@@ -328,22 +361,62 @@ def senders(headers):
             email.utils.getaddresses([str(h) for h in headers.get_all("from") or []])]
 
 
-def signers(headers):
+def signers(headers, server=""):
     """The domains whose DKIM signature passed, according to the first Authentication-Results header.
 
-    Only the first one counts: the mailbox server adds its own on top, and any further down came
-    with the email, so the sender could have written them.
+    Only the first one counts: the mailbox server adds its own on top, and any further down came with the
+    email, so the sender could have written them. But some servers add none to an email without a signature,
+    and then the first one is the sender's too. If the name of the server is given (or the end of it, for a
+    provider with several), only its word counts.
     """
-    results = headers.get_all("authentication-results") or []
-    if not results:
+    name, *results = auth_results(headers)
+    if server and not ("." + name).endswith("." + server):
         return []
-    text = COMMENT.sub("", str(results[0])[:4096].lower())
-    return [m.group(1) for result in text.split(";")[1:]  # the part before the first ";" is the server's name
-            if DKIM_PASS.match(result) for m in SIGNER.finditer(result)]
+    found = []
+    for result in results:
+        if result[:1] == ["dkim=pass"]:
+            for key, _, value in (prop.partition("=") for prop in result[1:]):
+                if key == "header.d":
+                    found.append(value)
+                elif key == "header.i" and "@" in value:
+                    found.append(value.rpartition("@")[2])
+    return found
 
 
-def dkim_pass(headers, domain):
-    return domain in signers(headers)
+def auth_results(headers):
+    """[the name of the server ("" if it does not say it), then each result as a list: ["dkim=pass", "header.d=…"]].
+
+    The sender chooses some of the values that a server writes here, so none can pass for anything else: a ";"
+    or a space between quotes or in a comment separates nothing, and quotes with more than an address are "?".
+    """
+    header = str((headers.get_all("authentication-results") or [""])[0]).lower()
+    parts, quote, comments, escaped = [""], None, 0, False
+    for c in header[:MAX_RESULTS]:
+        if escaped:
+            escaped = False
+            quote = None if quote is None else quote + "?"
+        elif c == "\\" and (comments or quote is not None):
+            escaped = True
+        elif comments:
+            comments += (c == "(") - (c == ")")
+        elif quote is not None:
+            if c == '"':
+                parts[-1] += quote if DOMAIN.fullmatch(quote) else "?"
+                quote = None
+            else:
+                quote += c
+        elif c == '"':
+            quote = ""
+        elif c == "(":
+            comments, parts[-1] = 1, parts[-1] + " "
+        elif c == ";":
+            parts.append("")
+        else:
+            parts[-1] += c
+    if comments or quote is not None or len(header) > MAX_RESULTS:
+        parts[-1] = ""  # cut halfway
+    results = [re.sub(" ?= ?", "=", " ".join(part.split())).split() for part in parts]
+    return [results[0][0] if results[0] and "=" not in results[0][0] else "", *results[1:]]
 
 
 def attachments(msg):
@@ -354,17 +427,18 @@ def attachments(msg):
         return []
 
 
-def body_text(msg):
-    part = msg.get_body(preferencelist=("plain",))
-    if part is not None:
-        return decoded(part)[:MAX_TEXT]
-    part = msg.get_body(preferencelist=("html",))
-    return html_to_text(decoded(part)) if part is not None else ""
+def body_text(msg, kind):
+    """The text of an email from its "plain" or its "html" part. "" if it does not have one."""
+    part = msg.get_body(preferencelist=(kind,))
+    if part is None:
+        return ""
+    text = decoded(part)
+    return (html_to_text(text) if kind == "html" else text)[:MAX_TEXT]
 
 
 def decoded(part):
     """The text of a part. A charset Python doesn't know (or an empty one) falls back to UTF-8."""
-    payload = (part.get_payload(decode=True) or b"")[:MAX_TEXT * 4]
+    payload = (part.get_payload(decode=True) or b"")[:MAX_PART]
     try:
         return payload.decode(part.get_content_charset() or "utf-8", errors="replace")
     except (LookupError, ValueError):
@@ -373,7 +447,6 @@ def decoded(part):
 
 def html_to_text(content):
     """HTML → text in one forward pass: drops the style, script and head blocks, then the tags."""
-    content = content[:MAX_TEXT]
     kept, pos = [], 0
     while True:
         start = BLOCK_START.search(content, pos)
@@ -389,8 +462,8 @@ def html_to_text(content):
 
 
 def labelled(label):
-    """Matches "Label", "Label:" and "Label: value", with the value as its group."""
-    return re.compile(re.escape(label) + r"\s*(?::\s*(.*))?", re.I)
+    """Matches "Label", "Label *", "Label:" and "Label: value", with the value as its group."""
+    return re.compile(re.escape(label) + r"[\s*]*(?::\s*(.*))?", re.I)
 
 
 def field(lines, label, labels):
@@ -403,27 +476,31 @@ def field(lines, label, labels):
         if m:
             value = lines[i + 1] if i + 1 < len(lines) else ""
             return "" if any(other and labelled(other).fullmatch(value) for other in labels) else value
-    # Or "Label value", "Label*: value"…, but not a longer word that starts the same.
+    # Or "Label value", but not a longer word that starts the same.
     loose = re.compile(re.escape(label) + r"(?!\w)[\s*:]*(.*)", re.I)
     return next((m.group(1) for m in map(loose.match, lines) if m), "")
 
 
-def between(lines, start, end):
-    """The lines after the one that starts with `start`, up to the one that starts with `end`. If there is
-    text after the colon of the first one ("Message: hello"), it is part of it."""
-    same_line = re.compile(re.escape(start.rstrip(": ")) + r"(?:\s*:|[^:]*:\s)\s*(.+)", re.I)
-    for i, line in enumerate(lines):
-        if line.lower().startswith(start.lower()):
-            m = same_line.match(line)
-            rest = ([m.group(1)] if m else []) + lines[i + 1:]
-            stop = next((j for j, other in enumerate(rest) if end and other.lower().startswith(end.lower())), len(rest))
-            return "\n".join(rest[:stop])
-    return ""
+def split_message(lines, start, end):
+    """(the message, the lines that are not part of it). The message goes from the line that starts with `start`,
+    with what there is after its colon ("Message: hello"), to the last one that starts with `end`: the visitor may
+    write one like that too, and a line too many is better than half a message."""
+    if start:
+        same_line = re.compile(re.escape(start.rstrip(": ")) + r"(?:\s*:|[^:]*:\s)\s*(.+)", re.I)
+        for i, line in enumerate(lines):
+            if line.lower().startswith(start.lower()):
+                m = same_line.match(line)
+                rest = ([m.group(1)] if m else []) + lines[i + 1:]
+                ends = [j for j, other in enumerate(rest) if end and other.lower().startswith(end.lower())]
+                stop = ends[-1] if ends else len(rest)
+                return "\n".join(rest[:stop]), lines[:i] + rest[stop:]
+    return "", lines
 
 
 def short(text):
-    """A subject for a notice: one line, without control characters, at most MAX_SUBJECT characters."""
-    text = " ".join("".join(c if c.isprintable() else " " for c in text[:MAX_SUBJECT * 2]).split())
+    """A subject for a notice: one line, without control characters, at most MAX_SUBJECT characters. "?" if
+    there is none, or it can't be read (None)."""
+    text = " ".join("".join(c if c.isprintable() else " " for c in (text or "")[:MAX_SUBJECT * 2]).split())
     return (text[:MAX_SUBJECT] + "…" if len(text) > MAX_SUBJECT else text) or "?"
 
 
