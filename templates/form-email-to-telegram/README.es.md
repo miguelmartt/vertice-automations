@@ -119,8 +119,8 @@ quien lo envió.
   falsificar.
 - Hay servidores que no añaden esa línea a un correo sin firma, y entonces la primera podría ser la que se
   ha inventado quien lo envía. Para cerrar ese hueco, pon en `DKIM_CHECKED_BY` el nombre con el que tu
-  servidor empieza la línea, que `--check` te enseña: `mx.example.net`, o `example.net` si tu proveedor
-  tiene varios (`mx1.example.net`…).
+  servidor empieza la línea, que `--check` te enseña: `mx.example.net`. Si tu proveedor tiene varios y
+  cambia de un correo a otro, pon con un punto delante lo que tienen en común: `.example.net`.
 
 Los correos que no pasan la comprobación siguen sin leer en el buzón, y el bot te dice cuántos se han
 quedado fuera.

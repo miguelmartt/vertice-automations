@@ -9,6 +9,7 @@ next check. At most MAX_PER_CHECK emails are handled per check. Any other email 
 """
 
 import base64
+import collections
 import email
 import email.utils
 import html
@@ -28,7 +29,6 @@ FAILED = "$FormFailed"  # IMAP keyword on the emails that were not forwarded
 MAX_PER_CHECK = 10
 MAX_SIZE = 5 * 1024 * 1024  # bigger emails are not downloaded
 MAX_HEADER = 65536  # bytes of the From, Subject and Authentication-Results headers that are read
-MAX_RESULTS = 4096  # characters of an Authentication-Results header that are looked at
 MAX_PART = 1024 * 1024  # bytes of the body that are decoded: its HTML may bring the logo inside, before the data
 MAX_TEXT = 65536  # characters of the body that are looked at, without the tags
 MAX_FALLBACK_BODY = 1500
@@ -40,8 +40,18 @@ HEADERS = f"(RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT AUTHENTICATION-RE
 TAG = re.compile(r"<[^<>]*>")
 BLOCK_START = re.compile(r"<(style|script|head)\b", re.I)
 BLOCK_END = {name: re.compile(r"</" + name + r"\s*>", re.I) for name in ("style", "script", "head")}
-DOMAIN = re.compile(r"[a-z0-9.@_-]*")
 SIZE = re.compile(rb"RFC822\.SIZE ([0-9]{1,15})")
+# The pieces of an Authentication-Results header, one alternative for each: a space, the ";" before the next
+# result, a comment, the reason in the words of the server, a key with its value, and a word on its own.
+PIECE = re.compile(r'''
+    [ \t\r\n]+
+  | (?P<next> ; )
+  | \( (?: [^()"\\] | "[^()"\\]*" | \( [^()"\\]* \) )* \)
+  | reason [ \t\r\n]*=[ \t\r\n]* "(?: [^"\\] | \\. )*" (?= [ \t\r\n;] | \Z )
+  | (?P<key> [^ \t\r\n;()"=]+ ) [ \t\r\n]*=[ \t\r\n]*
+    (?P<value> (?: "[^ \t\r\n;()"\\]*" )? [^ \t\r\n;()"]* ) (?= [ \t\r\n;(] | \Z )
+  | (?P<word> [^ \t\r\n;()"=]+ ) (?= [ \t\r\n;(] | \Z )
+''', re.X | re.S)
 
 
 class ForwardError(Exception):
@@ -265,8 +275,8 @@ class Inbox:
         message, others = split_message(lines, self.message_start, self.message_end)
         labels = [*self.fields, self.message_start.rstrip(": "), self.message_end.rstrip(": ")]
         # Outside of the message first: "Email: ..." may be something that the visitor has written in it.
-        found = {label: field(others, label, labels) or field(lines, label, labels) for label in self.fields}
-        return {label: value for label, value in found.items() if value}, message
+        found = {**values(lines, labels), **values(others, labels)}
+        return {label: found[label] for label in self.fields if found.get(label)}, message
 
     def look(self):
         """For --check, with the folder open read-only: how many emails are waiting, and the headers and the
@@ -366,16 +376,17 @@ def signers(headers, server=""):
 
     Only the first one counts: the mailbox server adds its own on top, and any further down came with the
     email, so the sender could have written them. But some servers add none to an email without a signature,
-    and then the first one is the sender's too. If the name of the server is given (or the end of it, for a
-    provider with several), only its word counts.
+    and then the first one is the sender's too. If the name of the server is given (or ".example.net", for any
+    whose name ends like that), only its word counts.
     """
     name, *results = auth_results(headers)
-    if server and not ("." + name).endswith("." + server):
+    if server and name != server and not (server[0] == "." and name.endswith(server)):
         return []
     found = []
     for result in results:
-        if result[:1] == ["dkim=pass"]:
-            for key, _, value in (prop.partition("=") for prop in result[1:]):
+        # With a word on its own, what comes before may be only the first half of a domain.
+        if result[:1] == [("dkim", "pass")] and all(value is not None for _, value in result):
+            for key, value in result[1:]:
                 if key == "header.d":
                     found.append(value)
                 elif key == "header.i" and "@" in value:
@@ -384,39 +395,32 @@ def signers(headers, server=""):
 
 
 def auth_results(headers):
-    """[the name of the server ("" if it does not say it), then each result as a list: ["dkim=pass", "header.d=…"]].
+    """[the name of the server ("" if it does not say it), then each result as a list of its keys and values:
+    [("dkim", "pass"), ("header.d", "example.com")]. A word on its own is a key, and None].
 
-    The sender chooses some of the values that a server writes here, so none can pass for anything else: a ";"
-    or a space between quotes or in a comment separates nothing, and quotes with more than an address are "?".
+    The sender chooses some of what a server writes here (the address it came from, the domain and the name of
+    the signature), and with a quote or a bracket in them could make the rest read as something else. So with
+    anything out of place, or that can be read in two ways, the whole header counts for nothing.
     """
-    header = str((headers.get_all("authentication-results") or [""])[0]).lower()
-    parts, quote, comments, escaped = [""], None, 0, False
-    for c in header[:MAX_RESULTS]:
-        if escaped:
-            escaped = False
-            quote = None if quote is None else quote + "?"
-        elif c == "\\" and (comments or quote is not None):
-            escaped = True
-        elif comments:
-            comments += (c == "(") - (c == ")")
-        elif quote is not None:
-            if c == '"':
-                parts[-1] += quote if DOMAIN.fullmatch(quote) else "?"
-                quote = None
-            else:
-                quote += c
-        elif c == '"':
-            quote = ""
-        elif c == "(":
-            comments, parts[-1] = 1, parts[-1] + " "
-        elif c == ";":
-            parts.append("")
-        else:
-            parts[-1] += c
-    if comments or quote is not None or len(header) > MAX_RESULTS:
-        parts[-1] = ""  # cut halfway
-    results = [re.sub(" ?= ?", "=", " ".join(part.split())).split() for part in parts]
-    return [results[0][0] if results[0] and "=" not in results[0][0] else "", *results[1:]]
+    # As it came: get_all() decodes the "=?utf-8?q?...?=" that the sender may have put in an address.
+    header = next((str(value) for name, value in headers.raw_items() if name.lower() == "authentication-results"), "")
+    header, parts, pos = header.lower(), [[]], 0
+    while pos < len(header):
+        piece = PIECE.match(header, pos)
+        if not piece:
+            return [""]
+        pos = piece.end()
+        if piece["next"]:
+            parts.append([])
+        elif piece["word"]:
+            parts[-1].append((piece["word"], None))
+        elif piece["key"]:
+            if "." in piece["key"] and header.startswith("(", pos):  # header.d=example.com(.attacker.example
+                return [""]
+            parts[-1].append((piece["key"], piece["value"].replace('"', "")))
+    if parts[0] and parts[0][0][1] is None:
+        return [parts[0][0][0].partition("/")[0], *parts[1:]]  # "mx.example.net/4Q1": with the number of the email
+    return ["", *parts]
 
 
 def attachments(msg):
@@ -466,19 +470,34 @@ def labelled(label):
     return re.compile(re.escape(label) + r"[\s*]*(?::\s*(.*))?", re.I)
 
 
-def field(lines, label, labels):
-    """The value after "Label:", or on the next line if there is nothing else on that one. "" if it is empty:
-    what comes next is another of the labels."""
-    for i, line in enumerate(lines):
-        m = labelled(label).fullmatch(line)
-        if m and m.group(1):
-            return m.group(1)
-        if m:
-            value = lines[i + 1] if i + 1 < len(lines) else ""
-            return "" if any(other and labelled(other).fullmatch(value) for other in labels) else value
-    # Or "Label value", but not a longer word that starts the same.
-    loose = re.compile(re.escape(label) + r"(?!\w)[\s*:]*(.*)", re.I)
-    return next((m.group(1) for m in map(loose.match, lines) if m), "")
+def values(lines, labels):
+    """{label: its value} of the labels that are there: what comes after "Label:", or the next line if there is
+    nothing else on that one. "" if it is empty: what comes next is another of the labels."""
+    labels = sorted(filter(None, labels), key=len, reverse=True)
+    patterns = [(label, labelled(label)) for label in labels]
+    # The label of each line and what there is after its colon, if it is one of them.
+    marks = [next(((label, m.group(1)) for label, m in ((label, p.fullmatch(line)) for label, p in patterns) if m), None)
+             for line in lines]
+    times, found = collections.Counter(mark[0] for mark in marks if mark), {}
+    for i, mark in enumerate(marks):
+        if not mark or found.get(mark[0]):
+            continue
+        label, value = mark
+        if not value and i + 1 < len(lines):
+            other = marks[i + 1]
+            # "Preferred contact" and, below, "Email": the value, and not the next label, if that label is also
+            # on another line and another one comes after this.
+            if not other or (other[1] is None and times[other[0]] > 1 and other[0] != label
+                             and (i + 2 == len(lines) or marks[i + 2])):
+                value = lines[i + 1]
+        found[label] = value or ""
+    for label in labels:
+        if label not in found:  # or "Label value", but not a longer word that starts the same
+            loose = re.compile(re.escape(label) + r"(?!\w)[\s*:]*(.*)", re.I)
+            m = next(filter(None, map(loose.match, lines)), None)
+            if m:
+                found[label] = m.group(1)
+    return found
 
 
 def split_message(lines, start, end):
@@ -493,7 +512,8 @@ def split_message(lines, start, end):
                 rest = ([m.group(1)] if m else []) + lines[i + 1:]
                 ends = [j for j, other in enumerate(rest) if end and other.lower().startswith(end.lower())]
                 stop = ends[-1] if ends else len(rest)
-                return "\n".join(rest[:stop]), lines[:i] + rest[stop:]
+                # Its label stays: with an empty field before it, what comes after the message is not its value.
+                return "\n".join(rest[:stop]), [*lines[:i], start.rstrip(": "), *rest[stop:]]
     return "", lines
 
 

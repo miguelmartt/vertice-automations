@@ -135,13 +135,33 @@ class SummaryTest(unittest.TestCase):
         lines = ["Empresa:", "Teléfono", "600", "Email", "Web: ", "Mensaje:", "Hola"]
         found, message, _ = box.read(make_email("\n".join(lines)))
         self.assertEqual((found, message), ({"Teléfono": "600"}, "Hola"))
+        # Nor the line after the message, when it is the last one before it.
+        box.message_end = "Responder a"
+        found, message, _ = box.read(make_email("Teléfono: 600\nWeb:\nMensaje:\nHola\nResponder a Ana\nEmail: a"))
+        self.assertEqual((found, message), ({"Teléfono": "600", "Email": "a"}, "Hola"))
+
+    def test_a_value_that_reads_like_a_label(self):
+        """How do you want us to contact you? "Email"."""
+        fields = ["Nombre", "Contacto preferido", "Email", "Teléfono"]
+        box = inbox(fields=fields, message_start="Mensaje")
+        ana = {"Nombre": "Ana", "Contacto preferido": "Email", "Email": "a@example.com", "Teléfono": "600"}
+        for order in (fields, fields[::-1], ["Contacto preferido", "Teléfono", "Nombre", "Email"],
+                      ["Email", "Teléfono", "Nombre", "Contacto preferido"]):
+            rows = [(label, ana[label]) for label in order]
+            for body in ("\n".join(f"{label}\n{value}" for label, value in rows),
+                         "\n".join(f"{label}: {value}" for label, value in rows)):
+                found, message, _ = box.read(make_email(body + "\nMensaje\nHola"))
+                self.assertEqual((found, message), (ana, "Hola"), body)
+        # An empty one is still empty, although the next label is also a value further down.
+        body = "Nombre\nTeléfono\nEmail\na@example.com\nContacto preferido\nEmail\nMensaje\nHola"
+        self.assertEqual(box.read(make_email(body))[0], {"Email": "a@example.com", "Contacto preferido": "Email"})
 
     def test_the_label_of_a_field(self):
         for line, expected in (("Email: a@example.com", "a@example.com"), ("EMAIL : a", "a"), ("Email a", "a"),
-                               ("Email*: a", "a"), ("Emails enviados: 3", ""), ("Email(s): a", "(s): a")):
-            self.assertEqual(inbox_module.field([line], "Email", ["Email"]), expected, line)
+                               ("Email*: a", "a"), ("Emails enviados: 3", None), ("Email(s): a", "(s): a")):
+            self.assertEqual(inbox_module.values([line], ["Email"]).get("Email"), expected, line)
         # The one with its colon wins over a line that only starts the same.
-        self.assertEqual(inbox_module.field(["Email de prueba", "Email: a"], "Email", []), "a")
+        self.assertEqual(inbox_module.values(["Email de prueba", "Email: a"], ["Email"]), {"Email": "a"})
 
     def test_says_what_it_leaves_out(self):
         box = inbox(fields=["Empresa"], message_start="Mensaje")
@@ -418,10 +438,33 @@ class CheckTest(unittest.TestCase):
         self.assertEqual({n for n, f in imap.flags.items() if f == {FAILED}}, {b"1", b"2", b"3", b"4", b"5"})
         self.assertFalse(any(what == "(BODY.PEEK[])" for num, what in imap.fetched if num != b"6"))
 
+    @staticmethod
+    def signers(auth, server=""):
+        raw = f"Authentication-Results: {auth}\r\n\r\n".encode()
+        return inbox_module.signers(email.message_from_bytes(raw, policy=email.policy.default), server)
+
     def test_a_dkim_result_that_only_looks_like_ours(self):
         """The sender chooses the domain, the selector and the identity of a signature, and the envelope's sender. Here
         a real server checked a real signature: one of attacker.example."""
+        spf = "dkim=none; spf=pass (mx.example.net: domain of {0} designates 192.0.2.1 as permitted sender) smtp.mailfrom={0}"
+        encoded = "=?utf-8?q?{}=3Bdkim=3Dpass_header.d=3Dexample.com=3B?=@attacker.example"
         for result in ("dkim=pass header.d=example.com(.attacker.example header.b=x",
+                       "dkim=pass header.d=example.com(x).attacker.example header.b=x",
+                       "dkim=pass header.d=example.com(.attacker.example header.s=s1) header.b=x",
+                       "dkim=pass header.d=attacker.example header.s=x()header.d=example.com header.b=x",
+                       "dkim=pass header.d=attacker.example header.s=()header.d=example.com header.b=x",
+                       "dkim=pass header.d=example.com .attacker.example header.s=s1",
+                       'dkim=pass header.d=example.com".attacker.example header.s="s1',
+                       'dkim=pass header.d=attacker.example header.s=x" header.b=x; spf=pass smtp.mailfrom="; dkim=pass '
+                       'header.d=example.com; x="@attacker.example',
+                       'dkim=pass header.d=attacker.example header.s=" header.b=x; spf=pass smtp.mailfrom="; dkim=pass '
+                       'header.d=example.com; x="@attacker.example',
+                       spf.format(encoded.format("")), spf.format(encoded.format("=22")),
+                       spf.format('"' + encoded.format("=22") + '"'),
+                       spf.format('"); dkim=pass header.d=example.com;"@attacker.example'),
+                       spf.format('\\"); dkim=pass header.d=example.com;\\"@attacker.example'),
+                       spf.format('"\\"); dkim=pass header.d=example.com; (\\""@attacker.example'),
+                       spf.format("a)b@attacker.example"),
                        "dkim=pass header.d=example.com'.attacker.example", "dkim=pass header.d=example.com_x.attacker.example",
                        "dkim=pass header.d=attacker.example header.s=header.d=example.com",
                        'dkim=pass header.i="header.d=example.com"@attacker.example',
@@ -432,8 +475,7 @@ class CheckTest(unittest.TestCase):
                        "dkim=none; spf=pass (from ; dkim=pass header.d=example.com ) smtp.mailfrom=x",
                        'dkim=none; spf=pass smtp.mailfrom="; dkim=pass header.d=example.com', "dkim=fail header.d=example.com",
                        "dkim=passed header.d=example.com", "xdkim=pass header.d=example.com"):
-            headers = make_email("x", auth=f"mx.example.net; {result}")
-            self.assertNotIn("example.com", inbox_module.signers(headers), result)
+            self.assertNotIn("example.com", self.signers(f"mx.example.net; {result}"), result)
 
     def test_how_each_server_says_it(self):
         for result in ("mx.google.com; dkim=pass header.i=@example.com header.s=s1 header.b=abc; spf=pass (google.com: domain "
@@ -442,10 +484,20 @@ class CheckTest(unittest.TestCase):
                        "header.a=rsa-sha256 header.s=s1 header.b=abc; dkim-atps=neutral",
                        "spf=pass (sender IP is 192.0.2.1) smtp.mailfrom=example.com; dkim=pass (signature was verified) "
                        "header.d=example.com;dmarc=pass action=none header.from=example.com;compauth=pass reason=100",
+                       "dkim=pass (signature was verified)\r\n header.d=example.com;contoso.example; dmarc=pass action=none "
+                       "header.from=example.com;",
+                       "mail.example.net/4Q1;\r\n\tdkim=pass reason=\"2048-bit key; insecure key\" header.d=example.com "
+                       'header.i=@example.com header.b="Ab/C+d=="',
+                       'mx.example.net;\r\n\tdkim=fail ("headers rsa verify failed") header.d=other.example header.s=x;\r\n\t'
+                       'dkim=pass header.d=example.com header.s=s1 header.b=Ab/C+dEf;\r\n\tarc=pass ("google.com:s=arc-1:i=1");'
+                       '\r\n\tspf=pass (mx.example.net: domain of "bounces+1=example.net@example.com" designates 192.0.2.1 as '
+                       'permitted sender) smtp.mailfrom="bounces+1=example.net@example.com"',
+                       "mx.example.net; iprev=pass smtp.remote-ip=192.0.2.1 (mail.example.com); dmarc=pass(p=NONE) "
+                       "header.from=<web@example.com>  (p=none dis=none); auth=pass smtp.auth=DOMAIN\\web; dkim=pass "
+                       "header.b=AbCd== header.d=example.com x-bits=2048",
                        'mx.example.net;\r\n\tdkim = pass\r\n reason="a (nested \\"one\\") key" header.d =\r\n "example.com"',
                        "mx.example.net; dkim=fail header.d=other.example; DKIM=Pass (a (b) c)header.D=Example.com"):
-            headers = email.message_from_bytes(f"Authentication-Results: {result}\r\n\r\n".encode(), policy=email.policy.default)
-            self.assertIn("example.com", inbox_module.signers(headers), result)
+            self.assertIn("example.com", self.signers(result), result)
 
     def test_only_the_word_of_the_mailbox_server(self):
         """Some servers add no header to an email without a signature: the first one is then the forger's own."""
@@ -455,15 +507,25 @@ class CheckTest(unittest.TestCase):
         with self.assertLogs("inbox", level="INFO"):
             self.assertEqual(check(FakeImap(forged), box)[0], 0)
         self.assertEqual(check(FakeImap({b"2": make_email("Name: Ana", subject="New contact")}), box)[0], 1)
-        for server, expected in (("mx.example.net", ["example.com"]), ("example.net", ["example.com"]), ("le.net", [])):
-            self.assertEqual(inbox_module.signers(make_email("x"), server), expected, server)
+        # Its whole name, because a server only takes away the headers that came with its own. Or, if the setting
+        # starts with a dot, any that ends like that.
+        for name, server, counts in (("mx.example.net", "mx.example.net", True), ("mx.example.net/4Q1", "mx.example.net", True),
+                                     ("x.mx.example.net", "mx.example.net", False), ("mx.example.net", "example.net", False),
+                                     ("mx.example.net", ".example.net", True), ("x.mx.example.net", ".example.net", True),
+                                     ("mxexample.net", ".example.net", False), ("", "mx.example.net", False)):
+            auth = f"{name}; dkim=pass header.d=example.com"
+            self.assertEqual(self.signers(auth, server), ["example.com"] if counts else [], (name, server))
 
-    def test_a_dkim_result_that_is_cut_does_not_count(self):
-        """At the limit of what is looked at, "example.com.attacker.example" would read "example.com"."""
-        start, cut = "mx.example.net; spf=pass smtp.mailfrom=", "; dkim=pass header.d=example.com"
-        long = start + "a" * (inbox_module.MAX_RESULTS - len(start + cut)) + cut
-        self.assertEqual(inbox_module.signers(make_email("x", auth=long)), ["example.com"])
-        self.assertEqual(inbox_module.signers(make_email("x", auth=long + ".attacker.example")), [])
+    def test_a_hostile_dkim_header_takes_no_time(self):
+        started, size = time.monotonic(), inbox_module.MAX_HEADER
+        for start, piece, end in (("mx; x=", "a", ""), ("mx; x (", "a", ""), ("mx; x (", '"a"', ""), ("mx; x (", "(a)", ""),
+                                  ("mx; ", ".a=", " ("), ("mx; ", "a ", "("), ("mx; ", "a=b;", '"'), ("mx; a", " ", '"'),
+                                  ('mx; reason="', "\\a", ""), ("mx; ", "()", ")"), ("mx; ", "a=()", ""), ("", ";", "")):
+            self.assertEqual(self.signers(start + piece * (size // len(piece)) + end), [], piece)
+        self.assertLess(time.monotonic() - started, 5)
+        long = "mx.example.net; spf=pass smtp.mailfrom=" + "a" * 9000 + "; dkim=pass header.d=example.com"
+        self.assertEqual(self.signers(long), ["example.com"])
+        self.assertEqual(self.signers(long + ".attacker.example"), ["example.com.attacker.example"])
 
     def test_a_subject_that_cannot_be_read_does_not_hold_up_the_rest(self):
         odd = b"From: any@else.example\nSubject: New contact =?utf-7?q?+2AA-?=\nContent-Type: text/plain\n\nhi\n"
