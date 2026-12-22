@@ -166,7 +166,7 @@ class BotTest(unittest.TestCase):
     def test_unban_validates_the_ip(self):
         self.bot.handle(message("/desbanear"))
         self.assertIn("ok:unban:192.0.2.7", buttons(self.tg.sent[0]["reply_markup"]))
-        self.bot.handle(button("ok:unban:1.2.3.4; rm -rf /"))
+        self.bot.handle(button("ok:unban:192.0.2.4; rm -rf /"))
         self.assertEqual(self.tg.edits[0]["text"], "Esa IP no es válida.")
         self.assertFalse(any(r[0] == "unban_ip.sh" for r in self.probes.ran))
         self.bot.handle(button("ok:unban:192.0.2.7"))
