@@ -15,10 +15,10 @@ code, tests, installer, systemd unit, example settings and README. Pick the ones
 
 | Template | What it does | Talks to |
 |---|---|---|
-| [`vertiguard`](templates/vertiguard/) | **VertiGuard** — watches a VPS through one Telegram bot: alerts only when something changes, a daily report (services, resources, security, backups, SSL, Docker, updates) and commands plus a button panel to check it and act from your phone, with Gemini for plain-word questions. UptimeRobot webhook included. | Telegram · Gemini · UptimeRobot |
+| [`vertiguard`](templates/vertiguard/) | **VertiGuard** — watches a VPS through one Telegram bot: alerts only when something changes (what broke, why, and for how long), a daily report (services, resources, security, backups, SSL, Docker, updates) and commands plus a button panel to check it and act from your phone, with Gemini for plain-word questions. UptimeRobot webhook included. | Telegram · Gemini · UptimeRobot |
 | [`form-email-to-telegram`](templates/form-email-to-telegram/) | Instant Telegram message when someone submits your website's contact form — watches the mailbox over IMAP, no changes to your site. | IMAP · Telegram |
-| [`telegram-personal-assistant`](templates/telegram-personal-assistant/) | A personal assistant on Telegram: morning email digest, today's agenda, an AI-picked news digest from your RSS feeds, an expense logger and a read-it-later that summarizes any link. | Gmail · Calendar · Sheets · Gemini · Telegram |
-| [`client-agency-toolkit`](templates/client-agency-toolkit/) | For freelancers and agencies: client-site uptime monitor, invoice generator (JSON → HTML → PDF → email) and a weekly analytics report by email. | Plausible · Gotenberg · SMTP · Telegram |
+| [`telegram-personal-assistant`](templates/telegram-personal-assistant/) | A personal assistant on Telegram: morning email digest, today's agenda, an AI-picked news digest from your RSS feeds, an expense logger with the total of any month and a read-it-later that summarizes any link. | Gmail · Calendar · Sheets · Gemini · Telegram |
+| [`client-agency-toolkit`](templates/client-agency-toolkit/) | For freelancers and agencies: client-site uptime monitor with each client's availability, invoices (JSON → HTML → PDF → email) that can also go out on their own every month, and a weekly analytics report by email for each client. | Plausible · Gotenberg · SMTP · Telegram |
 
 ---
 
@@ -47,9 +47,14 @@ cd vertice-automations
 sudo bash templates/<template>/install.sh
 ```
 
-Then fill in `/etc/<service>/<service>.env` as the template's README explains and start it with
-`systemctl enable --now <service>`. Re-running the installer after a `git pull` updates the code and
-keeps your settings. Logs: `journalctl -u <service> -f`.
+Then fill in `/etc/<service>/<service>.env` as the template's README explains, run the `--check`
+command that the installer shows you (it tries the settings and every connection, says what is wrong and
+sends nothing) and start it with `systemctl enable --now <service>`. Logs: `journalctl -u <service> -f`.
+
+To update, run the installer again after a `git pull`: it keeps your settings, tells you which new ones
+there are and restarts the service if it was running. What each version brings is in its
+[release](https://github.com/miguelmartt/vertice-automations/releases) and in the
+[changelog](CHANGELOG.md).
 
 ---
 
