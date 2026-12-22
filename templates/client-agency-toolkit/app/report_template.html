@@ -12,19 +12,22 @@
   th { background: #1a1a2e; color: #fff; font-size: 11px; text-transform: uppercase; }
   td.r, th.r { text-align: right; }
   table.cards { border-collapse: separate; border-spacing: 12px 0; margin: 18px -12px; }
-  td.card { width: 25%; background: #f8fafc; border: 1px solid #e5e7eb; border-radius: 8px; padding: 12px 16px; }
+  td.card { width: 25%; vertical-align: top; background: #f8fafc; border: 1px solid #e5e7eb; border-radius: 8px; padding: 12px 16px; }
   .card .n { font-size: 22px; font-weight: 700; }
+  .card .c { font-size: 12px; }
 </style>
 </head>
 <body>
   <h2>$title</h2>
   <div class="muted">$period</div>
   <table class="cards"><tr>
-    <td class="card"><div class="muted">$visitors_label</div><div class="n">$visitors</div></td>
-    <td class="card"><div class="muted">$pageviews_label</div><div class="n">$pageviews</div></td>
+    <td class="card"><div class="muted">$visitors_label</div><div class="n">$visitors</div><div class="c">$visitors_change</div></td>
+    <td class="card"><div class="muted">$pageviews_label</div><div class="n">$pageviews</div><div class="c">$pageviews_change</div></td>
     <td class="card"><div class="muted">$bounce_label</div><div class="n">$bounce_rate</div></td>
     <td class="card"><div class="muted">$duration_label</div><div class="n">$visit_duration</div></td>
   </tr></table>
+  <div class="muted" style="font-size:12px">$compared</div>
+  $availability
   <h3>$top_pages</h3>
   <table><thead><tr><th>$page_label</th><th class="r">$visitors_label</th></tr></thead><tbody>$pages</tbody></table>
   <h3>$top_sources</h3>
