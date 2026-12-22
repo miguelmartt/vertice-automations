@@ -27,6 +27,11 @@ for unit in templates/*/systemd/*.service; do
   complaints=$(systemd-analyze verify "$name.service" 2>&1 | grep -F "$name")
   check "systemd understands every line of the unit" "$complaints" ""
 
+  if [ "$name" = vertiguard ]; then  # the only one that needs root, and only for its probes
+    check "it can run a probe as root" "$(sudo -u "$name" sudo -n /opt/$name/system.sh 2>&1 | cut -c 1-6)" '{"ts":'
+    check "and nothing else" "$(sudo -u "$name" sudo -n id 2>/dev/null)" ""
+  fi
+
   echo "# mine" >>"$env"
   mine=$(cat "$env")
   check "installs again" "$(install_it "$folder")" 0
