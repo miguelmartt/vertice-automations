@@ -82,6 +82,6 @@ jobs:
           look_for "a Telegram bot token" "[0-9]{8,10}:[A-Za-z0-9_-]{35}"
           look_for "a Google key" "AIza[A-Za-z0-9_-]{35}|GOCSPX-[A-Za-z0-9_-]{20}"
           look_for "a GitHub token" "gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{50}"
-          if git ls-files | grep -E '(^|/)[^/]*\.env$|(^|/)\.env' | grep -v '\.env\.example$'; then
+          if git ls-files | grep -E '(^|/)\.env|\.env([.~].*)?$' | grep -v '\.env\.example$'; then
             echo ".env files must never be committed." >&2; exit 1
           fi

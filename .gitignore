@@ -1,13 +1,16 @@
 # Secrets never go in the repo: real settings live in /etc/<service>/<service>.env on the server.
-*.env
-!*.env.example
+# Nor their copies: vertiguard.env.bak, credentials.json.old...
 .env*
+*.env
+*.env[.~]*
 !*.env.example
 *.pem
 *.key
 id_*
-*credentials*.json
-*token*.json
+*client_secret*.json*
+*credentials*.json*
+*token*.json*
+state.json
 
 # Python
 __pycache__/
