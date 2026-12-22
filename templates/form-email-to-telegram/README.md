@@ -25,9 +25,10 @@ Website form ──email──▶ your mailbox ◀──IMAP every 60 s── fo
   are not notified twice, not even if the connection drops between one thing and the other.
 - If you list the labels your form uses (`FIELDS=Name,Email,Phone`), it pulls those values out
   (`Name: Ana`, or the label on one line and the value on the next). `MESSAGE_START` /
-  `MESSAGE_END` grab the free-text message. Without them, you get the subject and the body.
-  The names of the attached files are listed too, and a text too long for Telegram says that the rest
-  is in the mailbox.
+  `MESSAGE_END` grab the free-text message, up to the last line that starts like `MESSAGE_END`: a visitor
+  who happens to write one does not cut it short. Without them, or if none of your labels is there, you get
+  the subject and the body. The names of the attached files are listed too, and a text too long for Telegram
+  says that the rest is in the mailbox.
 - Every email is handled on its own, so a broken one never holds up the rest. One that is too big
   (over 5 MB, never downloaded) or can't be read gets a short notice with its subject instead; one
   that does not come from your website is left out, with one message per check saying how many. Those
@@ -74,6 +75,7 @@ Then edit `/etc/form-to-telegram/form-to-telegram.env`:
 | `SUBJECT_KEYWORD` | text the form emails have in their subject; empty = every email from `FORM_FROM` |
 | `FORM_FROM` | required: the From address your website sends the form emails with; `any` = every sender (not recommended) |
 | `DKIM_DOMAIN` | the domain whose DKIM signature must pass; empty = the domain of `FORM_FROM`, `off` = no DKIM check |
+| `DKIM_CHECKED_BY` | optional, the server whose word counts for that signature (see [Checking the sender](#checking-the-sender)) |
 | `SITE_NAME` | optional, shown in the title |
 | `FIELDS` | optional, comma-separated labels to pull out, in order |
 | `MESSAGE_START`, `MESSAGE_END` | optional, how the line where the free-text message starts begins, and the one where it ends |
@@ -102,16 +104,20 @@ half a CPU; it needs nothing but network access.
 
 ### Checking the sender
 
-`--check` tells you if the last form email passes. To see it for yourself, open one of your form emails in your mail client and look at its source ("Show original", "View
-source"). The **first** `Authentication-Results:` line is the one your mailbox server added, and it
-should say `dkim=pass` with `header.d=example.com` (or `header.i=@example.com`), your domain. Only
-that first line counts: any further down came with the email, and the sender could have written them.
+`--check` tells you if the last form email passes, and which server says so. To see it for yourself, open
+one of your form emails in your mail client and look at its source ("Show original", "View source"). The
+**first** `Authentication-Results:` line is the one your mailbox server added, and it should say
+`dkim=pass` with `header.d=example.com` (or `header.i=@example.com`), your domain. Only that first line
+counts: any further down came with the email, and the sender could have written them.
 
 - If it does, set `FORM_FROM` to the address in the email's `From:` and leave `DKIM_DOMAIN` empty (or
   set it to the `header.d` domain if it is not the one in `FORM_FROM`).
 - If there is no such line, or it does not pass, your website sends without DKIM. Turn DKIM on for your
   domain at your email provider if you can; until then, `DKIM_DOMAIN=off` checks only `FORM_FROM`,
   which anyone can fake.
+- Some servers add no such line to an email without a signature, and then the first one could be the
+  sender's own. To close that gap, put in `DKIM_CHECKED_BY` the name your server starts the line with, which
+  `--check` shows: `mx.example.net`, or `example.net` if your provider has several (`mx1.example.net`…).
 
 Emails that fail the check stay unread in the mailbox, and the bot says how many were left out.
 

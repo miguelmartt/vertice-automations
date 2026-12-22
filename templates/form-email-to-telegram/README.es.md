@@ -25,9 +25,10 @@ Formulario web ──correo──▶ tu buzón ◀──IMAP cada 60 s── for
   te avise dos veces, ni siquiera si se corta la conexión entre una cosa y la otra.
 - Si le dices qué etiquetas usa tu formulario (`FIELDS=Nombre,Email,Teléfono`), saca esos valores
   (`Nombre: Ana`, o la etiqueta en una línea y el valor en la siguiente). `MESSAGE_START` y
-  `MESSAGE_END` recogen el mensaje libre. Sin ellos, te llegan el asunto y el cuerpo. También salen los
-  nombres de los ficheros adjuntos y, si el texto no cabe en Telegram, avisa de que el resto está en el
-  buzón.
+  `MESSAGE_END` recogen el mensaje libre, hasta la última línea que empiece como `MESSAGE_END`: si el
+  visitante escribe una así por casualidad, no lo corta. Sin ellos, o si no aparece ninguna de tus
+  etiquetas, te llegan el asunto y el cuerpo. También salen los nombres de los ficheros adjuntos y, si el
+  texto no cabe en Telegram, avisa de que el resto está en el buzón.
 - Cada correo se trata por separado, así que uno roto nunca frena a los demás. Uno demasiado grande
   (más de 5 MB, que no llega a descargarse) o que no se puede leer se cambia por un aviso corto con su
   asunto; uno que no viene de tu web se queda fuera, con un mensaje por comprobación que dice cuántos.
@@ -74,6 +75,7 @@ Después edita `/etc/form-to-telegram/form-to-telegram.env`:
 | `SUBJECT_KEYWORD` | texto que llevan en el asunto los correos del formulario; vacío = todos los de `FORM_FROM` |
 | `FORM_FROM` | obligatorio: la dirección From con la que tu web manda los correos del formulario; `any` = cualquier remitente (no recomendado) |
 | `DKIM_DOMAIN` | el dominio cuya firma DKIM tiene que pasar; vacío = el dominio de `FORM_FROM`, `off` = sin comprobar DKIM |
+| `DKIM_CHECKED_BY` | opcional, el servidor cuya palabra vale para esa firma (mira [Comprobar el remitente](#comprobar-el-remitente)) |
 | `SITE_NAME` | opcional, aparece en el título |
 | `FIELDS` | opcional, etiquetas que sacar, separadas por comas y en orden |
 | `MESSAGE_START`, `MESSAGE_END` | opcional, cómo empieza la línea donde arranca el mensaje libre y la línea donde acaba |
@@ -103,7 +105,8 @@ un tope de 256 MB de memoria y media CPU; solo necesita salir a la red.
 
 ### Comprobar el remitente
 
-`--check` te dice si el último correo del formulario pasa. Para verlo por ti mismo, abre uno de los correos del formulario en tu cliente de correo y mira su código fuente («Mostrar
+`--check` te dice si el último correo del formulario pasa, y qué servidor lo dice. Para verlo por ti mismo,
+abre uno de los correos del formulario en tu cliente de correo y mira su código fuente («Mostrar
 original», «Ver código fuente»). La **primera** línea `Authentication-Results:` es la que añadió tu
 servidor de correo, y debería decir `dkim=pass` con `header.d=example.com` (o `header.i=@example.com`),
 tu dominio. Solo cuenta esa primera: las que haya más abajo venían con el correo y las pudo escribir
@@ -114,6 +117,10 @@ quien lo envió.
 - Si no hay esa línea, o no pasa, tu web envía sin DKIM. Activa DKIM para tu dominio en tu proveedor de
   correo si puedes; mientras tanto, `DKIM_DOMAIN=off` solo comprueba `FORM_FROM`, que cualquiera puede
   falsificar.
+- Hay servidores que no añaden esa línea a un correo sin firma, y entonces la primera podría ser la que se
+  ha inventado quien lo envía. Para cerrar ese hueco, pon en `DKIM_CHECKED_BY` el nombre con el que tu
+  servidor empieza la línea, que `--check` te enseña: `mx.example.net`, o `example.net` si tu proveedor
+  tiene varios (`mx1.example.net`…).
 
 Los correos que no pasan la comprobación siguen sin leer en el buzón, y el bot te dice cuántos se han
 quedado fuera.
