@@ -265,7 +265,7 @@ class FakeImap:
         if raw is None:
             return "OK", [None]  # what imaplib gives for an email that has just been deleted
         if "HEADER.FIELDS" in what:
-            head = re.split(rb"\r?\n\r?\n", raw, maxsplit=1)[0] + b"\n\n"
+            head = (re.split(rb"\r?\n\r?\n", raw, maxsplit=1)[0] + b"\n\n")[:inbox_module.MAX_HEADER]
             size = self.sizes.get(num, len(raw))
             return "OK", [(num + b" (RFC822.SIZE %d BODY[HEADER.FIELDS (FROM SUBJECT AUTHENTICATION-RESULTS)]<0> {%d}"
                            % (size, len(head)), head), b")"]
@@ -469,6 +469,12 @@ class CheckTest(unittest.TestCase):
                        "dkim=pass header.d=attacker.example header.s=header.d=example.com",
                        'dkim=pass header.i="header.d=example.com"@attacker.example',
                        'dkim=pass header.i="x header.d=example.com "@attacker.example',
+                       "dkim=pass header.d=attacker.example header.i=@example.com header.s=s1",
+                       "dkim=pass header.d=attacker.example header.i=x header.d=example.com y=@attacker.example",
+                       "dkim=pass header.i=x header.d=example.com y=@attacker.example",
+                       "dkim=pass header.i=x@attacker.example header.i=@example.com",
+                       "dkim=pass header.d=example.com.attacker.example header.i=web@example.com",
+                       "dkim=pass header.d=xample.com header.i=@example.com",
                        "dkim=pass (header.d=example.com) header.d=attacker.example",
                        'dkim=none; spf=pass smtp.mailfrom="; dkim=pass header.d=example.com"@attacker.example',
                        'dkim=none; spf=pass smtp.mailfrom="\\"; dkim=pass header.d=example.com;"@attacker.example',
@@ -498,6 +504,18 @@ class CheckTest(unittest.TestCase):
                        'mx.example.net;\r\n\tdkim = pass\r\n reason="a (nested \\"one\\") key" header.d =\r\n "example.com"',
                        "mx.example.net; dkim=fail header.d=other.example; DKIM=Pass (a (b) c)header.D=Example.com"):
             self.assertIn("example.com", self.signers(result), result)
+        self.assertEqual(self.signers("mx; dkim=pass header.d=example.com header.i=web@mail.example.com"),
+                         ["example.com", "mail.example.com"])
+
+    def test_headers_that_come_cut(self):
+        """The domain could go on after the cut."""
+        auth = "mx.example.net; dkim=pass header.s={} header.d=example.com"
+        room = inbox_module.MAX_HEADER - len(f"Authentication-Results: {auth.format('')}")
+        for size, count in ((room, 0), (room - 100, 1)):
+            raw = f"Authentication-Results: {auth.format('a' * size)}\r\nFrom: web@example.com\r\n\r\nName: Ana".encode()
+            imap = FakeImap({b"1": raw})
+            with self.assertLogs("inbox", level="INFO"):
+                self.assertEqual(check(imap, inbox(subject="", fields=["Name"], sender="", dkim_domain="example.com"))[0], count)
 
     def test_only_the_word_of_the_mailbox_server(self):
         """Some servers add no header to an email without a signature: the first one is then the forger's own."""

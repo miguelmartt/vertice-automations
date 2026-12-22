@@ -164,6 +164,8 @@ class Inbox:
         if not head:
             return "skipped"  # somebody has just deleted it
         try:
+            if len(head) >= MAX_HEADER:
+                raise ValueError("they are too long")  # and what it has here is only the first half of one of them
             headers = email.message_from_bytes(head, policy=policy.default)
             subject = str(headers.get("subject", ""))
             reason = self.not_from_site(headers)
@@ -382,16 +384,19 @@ def signers(headers, server=""):
     name, *results = auth_results(headers)
     if server and name != server and not (server[0] == "." and name.endswith(server)):
         return []
-    found = []
+    found = {}
     for result in results:
-        # With a word on its own, what comes before may be only the first half of a domain.
-        if result[:1] == [("dkim", "pass")] and all(value is not None for _, value in result):
-            for key, value in result[1:]:
-                if key == "header.d":
-                    found.append(value)
-                elif key == "header.i" and "@" in value:
-                    found.append(value.rpartition("@")[2])
-    return found
+        said = dict(result)
+        # With a word on its own, what comes before may be only the first half of a domain. And of what is said twice,
+        # one may be the sender's.
+        if result[:1] != [("dkim", "pass")] or None in said.values() or len(said) < len(result):
+            continue
+        signed = said.get("header.d", "")
+        _, at, user = said.get("header.i", f"@{signed}").rpartition("@")
+        # The user of a signature is of its domain, or of one below it. A server that checks them takes nothing else.
+        if at and user and ("." + user).endswith("." + (signed or user)):
+            found.update({signed or user: None, user: None})
+    return list(found)
 
 
 def auth_results(headers):
