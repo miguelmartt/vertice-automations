@@ -1,36 +1,71 @@
-"""Expense logger: "12 lunch" becomes a row in the Expenses tab; /month (or /mes) sums the month by category.
+"""Expense logger: "12 lunch" becomes a row in the Expenses tab; /month (or /mes) sums a month by category.
 
 Tab layout, first row as header: Date | Amount | Currency | Category | Note (columns A to E).
 """
 
 import re
 from collections import namedtuple
+from datetime import date, timedelta
 
-# The first number in the message, with an optional currency before or after it: 12, 12,50, 12.5€,
-# 12 eur, $12...
-AMOUNT = re.compile(r"(?:(€|\$)\s*)?(\d+(?:[.,]\d+)?)\s*(€|\$|(?:euros?|eur|usd)\b)?", re.IGNORECASE)
-CURRENCIES = {"€": "€", "eur": "€", "euro": "€", "euros": "€", "$": "$", "usd": "$"}
+CURRENCIES = {"€": "€", "eur": "€", "euro": "€", "euros": "€", "$": "$", "usd": "$", "£": "£", "gbp": "£"}
+MONTHS = {"ene": 1, "jan": 1, "feb": 2, "mar": 3, "abr": 4, "apr": 4, "may": 5, "jun": 6, "jul": 7, "ago": 8,
+          "aug": 8, "sep": 9, "set": 9, "oct": 10, "nov": 11, "dic": 12, "dec": 12}
+LAST_MONTH = ("last", "previous", "anterior", "pasado")
+SHEETS_DAY_0 = date(1899, 12, 30)  # what Sheets counts the days of a real date from
 
 Expense = namedtuple("Expense", "date amount currency category note")
 
 
-def parse(text, day, currency, uncategorized):
-    """"12 lunch", "12€ lunch", "lunch 12,50"... -> Expense, or None if there is no amount.
+def number(text):
+    """12,5 and 12.50 -> 12.5; 1.200 and 1,200 -> 1200; 1.234,56 and 1,234.56 -> 1234.56.
 
-    Whatever is not the amount is the note, and its first word (lowercase) the category.
+    Three digits after the only kind of separator are thousands: no price has three decimals. None for
+    what is not an amount, like a date.
+    """
+    *whole, last = re.split("[.,]", text)
+    marks = re.findall("[.,]", text)
+    if not whole:
+        return float(last)
+    if len(set(marks)) == 1 and len(last) == 3 and len(whole[0]) <= 3 and not whole[0].startswith("0"):
+        whole, last = [*whole, last], "0"  # there are no decimals
+    elif len(marks) > 1 and (marks[-1] == marks[0] or len(set(marks[:-1])) > 1):
+        return None
+    if len(whole) > 1 and (len(whole[0]) > 3 or any(len(group) != 3 for group in whole[1:])):
+        return None
+    return float("".join(whole) + "." + last)
+
+
+def find_amount(text, currency):
+    """(match, amount, currency) of the amount in a text: the first number with a currency next to it or, if
+    there is none, the first number, in the given currency. None if there are no numbers."""
+    names = {**CURRENCIES, currency.lower(): currency}
+    any_name = "|".join(re.escape(name) for name in sorted(names, key=len, reverse=True))
+    # A number stuck to a letter is not one: 2x1, 3kg, A12.
+    pattern = re.compile(rf"(?<![\w.,])(?:({any_name})\s*)?(\d+(?:[.,]\d+)*)(?:\s*({any_name})(?!\w)|(?!\w))", re.I)
+    found = []
+    for match in pattern.finditer(text):
+        before, digits, after = match.groups()
+        amount = number(digits)
+        if amount is not None:
+            found.append((match, amount, names[(after or before).lower()] if after or before else None))
+    best = next((f for f in found if f[2]), found[0] if found else None)
+    return best and (best[0], best[1], best[2] or currency)
+
+
+def parse(text, day, currency, uncategorized):
+    """"12 lunch", "12€ lunch", "lunch 12,50", "2 coffees 3€"... -> Expense, or None if there is no amount.
+
+    Whatever is not the amount is the note, and its first word (lowercase, not a number) the category.
     day is the date to log (YYYY-MM-DD), currency the one used when the message names none.
     """
-    match = AMOUNT.search(text)
-    if not match:
+    found = find_amount(text, currency)
+    if not found:
         return None
-    symbol, number, word = match.groups()
-    amount = float(number.replace(",", "."))
-    if word or symbol:
-        currency = CURRENCIES[(word or symbol).lower()]
-    rest = text[:match.start()] + " " + text[match.end():]
-    note = " ".join(rest.replace("€", " ").replace("$", " ").split())
-    category = note.split()[0].strip(".,;:!?").lower() if note else ""
-    return Expense(day, amount, currency, category or uncategorized, note or uncategorized)
+    match, amount, currency = found
+    words = (text[:match.start()] + " " + text[match.end():]).strip(" -–:,;\n").split()
+    names = [word.strip(".,;:!?¡¿()\"'«»") for word in words]
+    category = next((name for name in names if name[:1].isalpha()), names[0] if names else "").lower()
+    return Expense(day, amount, currency, category or uncategorized, " ".join(words) or uncategorized)
 
 
 def show(amount):
@@ -38,55 +73,95 @@ def show(amount):
     return f"{amount:.2f}".rstrip("0").rstrip(".")
 
 
-def _number(value):
-    try:
-        return float(str(value).replace(",", "."))
-    except ValueError:
-        return 0.0
-
-
 def _cell(row, i):
     return str(row[i]).strip() if i < len(row) else ""  # Sheets leaves out empty cells at the end
 
 
+def _month(row):
+    """YYYY-MM of a row. The bot writes the date as text; one typed by hand is a real date, a number for Sheets."""
+    if row and isinstance(row[0], (int, float)) and 0 < row[0] < 200000:
+        return (SHEETS_DAY_0 + timedelta(days=int(row[0]))).strftime("%Y-%m")
+    return _cell(row, 0)[:7]
+
+
+def _amount(row, currency):
+    """(amount or None, currency) of a row, whoever wrote it."""
+    value, named = row[1] if len(row) > 1 else "", _cell(row, 2)
+    if isinstance(value, (int, float)):
+        return float(value), named or currency
+    found = find_amount(value.strip().lstrip("-"), named or currency)
+    if not found:
+        return None, named or currency
+    return -found[1] if value.strip().startswith("-") else found[1], named or found[2]
+
+
 def month_summary(rows, month, t, currency):
-    """Total and per-category sums of the rows whose date starts with month (YYYY-MM).
+    """Total and per-category sums of the rows of a month (YYYY-MM), each currency on its own.
 
     The header row never matches, so it does not need to be skipped.
     """
-    mine = [row for row in rows if _cell(row, 0).startswith(month)]
+    mine = [row for row in rows if _month(row) == month]
     if not mine:
         return t("month_empty", month=month)
-    total = 0.0
-    by_category = {}
+    found, unreadable = {}, 0  # {currency: {category: [amounts]}}
     for row in mine:
-        amount = _number(row[1]) if len(row) > 1 else 0.0
-        category = _cell(row, 3) or t("other_category")
-        total += amount
-        by_category[category] = by_category.get(category, 0.0) + amount
-    currency = _cell(mine[0], 2) or currency
-    lines = [f"• {c}: {v:.2f}{currency}"
-             for c, v in sorted(by_category.items(), key=lambda kv: kv[1], reverse=True)]
-    head = t("month_summary", month=month, total=f"{total:.2f}", currency=currency, count=len(mine))
-    return head + "\n\n" + "\n".join(lines)
+        amount, its_currency = _amount(row, currency)
+        if amount is None:
+            unreadable += 1
+            continue
+        found.setdefault(its_currency, {}).setdefault(_cell(row, 3) or t("other_category"), []).append(amount)
+    text = t("month_title", month=month)
+    for its_currency, categories in sorted(found.items(), key=lambda c: -sum(map(len, c[1].values()))):
+        sums = sorted(((sum(amounts), name) for name, amounts in categories.items()), key=lambda s: -s[0])
+        text += "\n" + t("month_total", total=f"{sum(s for s, _ in sums):.2f}", currency=its_currency,
+                         count=sum(map(len, categories.values()))) + "\n\n"
+        text += "\n".join(f"• {name}: {total:.2f}{its_currency}" for total, name in sums) + "\n"
+    if unreadable:
+        text += "\n" + t("month_unreadable", count=unreadable)
+    return text.rstrip("\n")
+
+
+def which_month(text, today):
+    """What comes after /month, as YYYY-MM: nothing (this month), "last", 11, november, 2025-11 or 11/2025.
+    Without a year, the latest one. None if it is not a month."""
+    text = re.sub(r"\s+(?:del?|of)\s+|\s+", " ", text.strip().lower())
+    if not text:
+        return today.strftime("%Y-%m")
+    if text in LAST_MONTH:
+        return (today.replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
+    match = re.fullmatch(r"(?:(\d{4})[-/. ])?(\d{1,2}|[a-z]+)(?:[-/. ](\d{4}))?", text)
+    if not match:
+        return None
+    before, name, after = match.groups()
+    month = int(name) if name.isdigit() else MONTHS.get(name[:3], 0)
+    if not 1 <= month <= 12:
+        return None
+    year = int(before or after or (today.year if month <= today.month else today.year - 1))
+    return f"{year}-{month:02d}"
 
 
 class Expenses:
-    def __init__(self, sheets, sheet, t, now, currency="€"):
+    def __init__(self, sheets, sheet, t, now, currency="€", undo=None):
         self.sheets = sheets
         self.sheet = sheet
         self.t = t
         self.now = now
         self.currency = currency
+        self.undo = undo
 
     def log(self, text):
         """Saves the expense and returns the confirmation, or None if the text has no amount."""
         expense = parse(text, self.now().strftime("%Y-%m-%d"), self.currency, self.t("uncategorized"))
         if expense is None:
             return None
-        self.sheets.append(self.sheet, list(expense))
-        return self.t("expense_saved", amount=show(expense.amount), currency=expense.currency,
-                      note=expense.note)
+        where = self.sheets.append(self.sheet, list(expense))
+        what = f"{show(expense.amount)}{expense.currency} · {expense.note}"
+        if self.undo:
+            self.undo.remember(where, list(expense), what)
+        return self.t("expense_saved", what=what)
 
-    def month(self):
-        return month_summary(self.sheets.rows(self.sheet), self.now().strftime("%Y-%m"), self.t, self.currency)
+    def month(self, which=""):
+        month = which_month(which, self.now())
+        if month is None:
+            return self.t("month_unknown")
+        return month_summary(self.sheets.rows(self.sheet), month, self.t, self.currency)

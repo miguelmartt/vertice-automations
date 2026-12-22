@@ -612,6 +612,13 @@ class GeminiTest(unittest.TestCase):
 
     HELLO = b'{"candidates":[{"content":{"parts":[{"text":"hello"}]}}]}'
 
+    def test_an_empty_answer_is_an_error(self):
+        empty = {"candidates": [{"content": {"role": "model", "parts": [{"text": "hmm", "thought": True}]},
+                                 "finishReason": "MAX_TOKENS"}]}
+        with mock.patch.object(gemini.Gemini, "generate", return_value=empty):
+            with self.assertRaisesRegex(gemini.GeminiError, r"empty answer \(MAX_TOKENS\)"):
+                gemini.Gemini("KEY").ask("hello")
+
     def test_a_temporary_problem_is_tried_again(self):
         overloaded = '{"error":{"code":503,"message":"The model is overloaded. Please try again later."}}'
         with self.assertLogs("gemini", level="WARNING"):

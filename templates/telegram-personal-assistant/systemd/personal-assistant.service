@@ -10,23 +10,35 @@ Group=personal-assistant
 ExecStart=/usr/bin/python3 -s /opt/personal-assistant/app/assistant.py /etc/personal-assistant/personal-assistant.env
 Restart=always
 RestartSec=10
-# /var/lib/personal-assistant: the Telegram offset, so a restart never handles a message twice.
+# 78: a wrong setting. Trying again would not fix it; the log says which one.
+RestartPreventExitStatus=78
+# /var/lib/personal-assistant: its place in the messages, the digests of today and what /undo can delete.
 StateDirectory=personal-assistant
 StateDirectoryMode=0750
+UMask=0077
 Environment=PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+# A huge page or feed can't take the server down with it.
+MemoryMax=256M
+CPUQuota=50%
 
 # Hardening: it only needs to read its code and config, write its state and reach HTTPS APIs.
 NoNewPrivileges=yes
+CapabilityBoundingSet=
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
+ProtectKernelLogs=yes
 ProtectControlGroups=yes
+ProtectProc=invisible
 RestrictSUIDSGID=yes
+RestrictNamespaces=yes
 LockPersonality=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
 
 [Install]
 WantedBy=multi-user.target

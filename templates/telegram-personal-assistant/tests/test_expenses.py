@@ -5,8 +5,9 @@ from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "app"))
 
-from expenses import Expenses, month_summary, parse, show  # noqa: E402
+from expenses import Expenses, month_summary, number, parse, show, which_month  # noqa: E402
 from messages import Messages  # noqa: E402
+from undo import KEEP, Undo  # noqa: E402
 
 DAY = "2026-10-30"
 NOW = datetime(2026, 10, 30, 23, 30, tzinfo=timezone(timedelta(hours=1)))
@@ -24,9 +25,23 @@ class FakeSheets:
 
     def append(self, sheet, row):
         self.appended.append((sheet, row))
+        return f"{sheet}!A{len(self.appended)}:E{len(self.appended)}"
 
     def rows(self, sheet):
         return self._rows
+
+    def read(self, where):
+        """As Sheets gives it: without the empty cells at the end, and no row if they are all empty."""
+        row = list(self._row(where))
+        while row and row[-1] == "":
+            row.pop()
+        return [row] if row else []
+
+    def clear(self, where):
+        self._row(where).clear()
+
+    def _row(self, where):
+        return self.appended[int(where.rsplit("E", 1)[1]) - 1][1]
 
 
 class ParseTest(unittest.TestCase):
@@ -47,6 +62,31 @@ class ParseTest(unittest.TestCase):
 
     def test_default_currency(self):
         self.assertEqual(amount("12 lunch", currency="$"), (12.0, "$", "lunch", "lunch"))
+        self.assertEqual(amount("12 kr lunch", currency="kr"), (12.0, "kr", "lunch", "lunch"))
+        self.assertEqual(amount("£12 lunch"), (12.0, "£", "lunch", "lunch"))
+
+    def test_thousands_and_decimals(self):
+        for text, expected in (("12", 12), ("12,5", 12.5), ("12.50", 12.5), ("1.200", 1200), ("1,200", 1200),
+                               ("12.345", 12345), ("1.234,56", 1234.56), ("1,234.56", 1234.56),
+                               ("1.234.567", 1234567), ("1.234.567,8", 1234567.8), ("0.500", 0.5), ("0,125", 0.125),
+                               ("1234.567", 1234.567), ("24.12.2026", None), ("1,2,3", None), ("1.23,456.7", None),
+                               ("12.34,5", None)):
+            self.assertEqual(number(text), expected, text)
+        self.assertEqual(amount("alquiler 1.200 €"), (1200.0, "€", "alquiler", "alquiler"))
+
+    def test_the_number_with_a_currency_is_the_amount(self):
+        self.assertEqual(amount("2 cafés 3,50€"), (3.5, "€", "cafés", "2 cafés"))
+        self.assertEqual(amount("cena 24.12.2026 a las 21:30 45 euros"),
+                         (45.0, "€", "cena", "cena 24.12.2026 a las 21:30"))
+
+    def test_a_number_stuck_to_a_word_is_not_the_amount(self):
+        self.assertEqual(amount("2x1 pizza 12"), (12.0, "€", "pizza", "2x1 pizza"))
+        self.assertEqual(amount("3kg naranjas 5"), (5.0, "€", "naranjas", "3kg naranjas"))
+        self.assertIsNone(parse("A12", DAY, "€", "-"))
+
+    def test_separators_around_the_note(self):
+        self.assertEqual(amount("-12 - lunch,"), (12.0, "€", "lunch", "lunch"))
+        self.assertEqual(amount("🍕 12"), (12.0, "€", "🍕", "🍕"))
 
     def test_category_is_the_first_word_lowercase(self):
         self.assertEqual(amount("Groceries, weekly shop 54.20"),
@@ -84,8 +124,36 @@ class MonthSummaryTest(unittest.TestCase):
                                "• lunch: 32.50€\n• taxi: 7.50€\n• (otros): 3.00€")
 
     def test_empty_month(self):
-        self.assertEqual(month_summary(self.ROWS, "2026-11", Messages("en"), "€"),
-                         "📊 2026-11: no expenses logged this month yet.")
+        self.assertEqual(month_summary(self.ROWS, "2026-11", Messages("en"), "€"), "📊 2026-11: no expenses logged.")
+
+    def test_each_currency_on_its_own(self):
+        rows = [*self.ROWS, ["2026-10-05", 15, "$", "taxi", "taxi"]]
+        self.assertEqual(month_summary(rows, "2026-10", Messages("en"), "€"),
+                         "📊 Expenses for 2026-10\nTotal: 43.00€ in 4 entries\n\n"
+                         "• lunch: 32.50€\n• taxi: 7.50€\n• (other): 3.00€\n\n"
+                         "Total: 15.00$ in 1 entries\n\n• taxi: 15.00$")
+
+    def test_rows_typed_by_hand(self):
+        rows = [
+            [46325, "1.200,50 €", "", "rent"],  # a real date of the spreadsheet (2026-10-30), and text as amount
+            [46325.75, "$5", "", "taxi"],
+            ["2026-10-30", "-20", "€", "rent"],  # a refund
+            ["2026-10-30", "about ten", "€", "rent"],
+            ["2026-10-30"],
+            [46327, 7, "€", "rent"],  # 2026-11-01
+        ]
+        self.assertEqual(month_summary(rows, "2026-10", Messages("en"), "€"),
+                         "📊 Expenses for 2026-10\nTotal: 1180.50€ in 2 entries\n\n• rent: 1180.50€\n\n"
+                         "Total: 5.00$ in 1 entries\n\n• taxi: 5.00$\n\n"
+                         "⚠️ 2 more with an amount I can't read, not added.")
+
+    def test_which_month(self):
+        for text, expected in (("", "2026-10"), ("10", "2026-10"), ("3", "2026-03"), ("11", "2025-11"),
+                               ("noviembre", "2025-11"), ("Sept", "2026-09"), ("last", "2026-09"),
+                               ("2025-02", "2025-02"), ("2/2025", "2025-02"), ("febrero de 2025", "2025-02"),
+                               ("feb  2025", "2025-02"), ("13", None), ("0", None), ("lunch", None), ("2025", None)):
+            self.assertEqual(which_month(text, NOW), expected, text)
+        self.assertEqual(which_month("anterior", NOW.replace(month=1)), "2025-12")
 
 
 class ExpensesTest(unittest.TestCase):
@@ -104,6 +172,59 @@ class ExpensesTest(unittest.TestCase):
         sheets = FakeSheets([["2026-10-30", 5, "$", "coffee", "coffee"]])
         text = Expenses(sheets, "Expenses", Messages(), lambda: NOW, currency="$").month()
         self.assertTrue(text.startswith("📊 Expenses for 2026-10\nTotal: 5.00$ in 1 entries"))
+
+    def test_another_month(self):
+        sheets = FakeSheets([["2025-11-02", 5, "€", "coffee", "coffee"]])
+        expenses = Expenses(sheets, "Expenses", Messages(), lambda: NOW)
+        self.assertIn("Total: 5.00€", expenses.month("11"))
+        self.assertIn("Which month?", expenses.month("lunch"))
+
+
+class UndoTest(unittest.TestCase):
+    def setUp(self):
+        self.sheets, self.store = FakeSheets(), {}
+        self.store_set = self.store.__setitem__
+
+    def make(self):
+        store = type("Store", (), {"get": self.store.get, "set": lambda _, key, value: self.store_set(key, value)})()
+        undo = Undo(self.sheets, Messages(), store)
+        return undo, Expenses(self.sheets, "Expenses", Messages(), lambda: NOW, undo=undo)
+
+    def test_deletes_the_last_ones_also_after_a_restart(self):
+        _, expenses = self.make()
+        expenses.log("12 lunch")
+        expenses.log("3,50 coffee")
+        undo, _ = self.make()
+        self.assertEqual(undo.undo(), "🗑️ Deleted: 3.5€ · coffee")
+        self.assertEqual(undo.undo(), "🗑️ Deleted: 12€ · lunch")
+        self.assertEqual(self.sheets.appended, [("Expenses", []), ("Expenses", [])])
+        self.assertEqual(undo.undo(), "There is nothing to undo.")
+
+    def test_a_row_that_has_changed_stays(self):
+        undo, expenses = self.make()
+        expenses.log("12 lunch")
+        self.sheets.appended[0][1][1] = 13
+        self.assertIn("its row has changed since: 12€ · lunch", undo.undo())
+        self.assertEqual(self.sheets.appended[0][1][1], 13)
+        self.assertEqual(undo.undo(), "There is nothing to undo.")
+
+    def test_only_a_few_are_kept(self):
+        undo, expenses = self.make()
+        for _ in range(KEEP + 5):
+            expenses.log("1 coffee")
+        self.assertEqual(len(self.store["undo"]), KEEP)
+
+    def test_a_full_disk_does_not_hide_that_it_was_saved(self):
+        undo, expenses = self.make()
+
+        def full(key, value):
+            raise OSError(28, "No space left on device")
+
+        self.store_set = full
+        with self.assertLogs("undo", "ERROR"):
+            self.assertEqual(expenses.log("12 lunch"), "💸 Logged: 12€ · lunch")
+        with self.assertLogs("undo", "ERROR"):
+            self.assertEqual(undo.undo(), "🗑️ Deleted: 12€ · lunch")
 
 
 if __name__ == "__main__":

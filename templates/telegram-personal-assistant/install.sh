@@ -1,65 +1,71 @@
 #!/usr/bin/env bash
-# Installs or updates the Telegram personal assistant. Run it as root from this folder:
-#
-#   sudo bash install.sh
-#
-# Creates the personal-assistant user, copies the code to /opt/personal-assistant, the config to
-# /etc/personal-assistant (never overwriting an existing one) and the systemd unit. It does not start
-# the service the first time: fill in the config first (see the README). Running it again updates the
-# code, and restarts the service if it is running.
+# Telegram personal assistant · installer. Run it as root from a clone of the repo:
+#   sudo bash templates/telegram-personal-assistant/install.sh
+# Re-running it updates the code and keeps your settings. It never starts the service the first
+# time; if it is already running, it restarts it with the new code and makes sure it stays up.
 set -euo pipefail
 
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 NAME=personal-assistant
-SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-APP_DIR="/opt/$NAME"
-CONF_DIR="/etc/$NAME"
-CONF="$CONF_DIR/$NAME.env"
-UNIT="/etc/systemd/system/$NAME.service"
+OPT=/opt/$NAME
+ETC=/etc/$NAME
 
-if [[ $EUID -ne 0 ]]; then
-    echo "Run it as root: sudo bash $0" >&2
-    exit 1
-fi
-if ! command -v python3 >/dev/null 2>&1; then
-    echo "python3 is not installed" >&2
-    exit 1
-fi
-if ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))'; then
-    echo "Python 3.9 or newer is needed (found $(python3 --version 2>&1))" >&2
-    exit 1
-fi
+[ "$(id -u)" = 0 ] || { echo "Run it as root: sudo bash $0" >&2; exit 1; }
+python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))' 2>/dev/null \
+  || { echo "This template needs python3 3.9 or newer." >&2; exit 1; }
 
-# System user and group, without a shell or a home.
-if ! id -u "$NAME" >/dev/null 2>&1; then
-    useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$NAME"
-    echo "Created the system user $NAME"
-fi
+echo "== User $NAME"
+id "$NAME" >/dev/null 2>&1 \
+  || useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$NAME"
 
-# Code: replaced as a whole, so files removed from the template do not linger.
-install -d -m 755 -o root -g root "$APP_DIR"
-rm -rf "${APP_DIR:?}/app"
-install -d -m 755 -o root -g root "$APP_DIR/app"
-install -m 644 -o root -g root "$SRC"/app/*.py "$APP_DIR/app/"
-echo "Installed the code in $APP_DIR/app"
+echo "== Code in $OPT"
+install -d -m 755 -o root -g root "$OPT" "$OPT/app"
+for f in "$OPT"/app/*.py; do
+  [ -e "$f" ] || continue
+  [ -e "$HERE/app/$(basename "$f")" ] || { rm -f "$f"; echo "   removed old $(basename "$f")"; }
+done
+install -m 644 -o root -g root "$HERE"/app/*.py "$OPT/app/"
+install -m 644 -o root -g root "$HERE/$NAME.env.example" "$OPT/"
 
-# Config: readable by the service, writable only by root. An existing one is never touched.
-install -d -m 750 -o root -g "$NAME" "$CONF_DIR"
-if [[ -e "$CONF" ]]; then
-    echo "Kept the existing $CONF"
-else
-    install -m 640 -o root -g "$NAME" "$SRC/$NAME.env.example" "$CONF"
-    echo "Created $CONF: fill it in before starting the service"
-fi
+echo "== Settings in $ETC (an existing file is kept)"
+install -d -m 750 -o root -g "$NAME" "$ETC"
+[ -e "$ETC/$NAME.env" ] || install -m 640 -o root -g "$NAME" "$HERE/$NAME.env.example" "$ETC/$NAME.env"
+# Also on a file that was already there: it opens your mail, so only root and the service read it.
+chown root:"$NAME" "$ETC/$NAME.env"
+chmod 640 "$ETC/$NAME.env"
+# Settings that came with a later version than your file. They have a default, so nothing breaks.
+new=""
+for key in $(sed -n 's/^\([A-Z][A-Z0-9_]*\)=.*/\1/p' "$OPT/$NAME.env.example"); do
+  grep -qE "^[#[:space:]]*${key}[[:space:]]*=" "$ETC/$NAME.env" || new="$new $key"
+done
+[ -z "$new" ] || echo "   not in $ETC/$NAME.env yet, optional (explained in $OPT/$NAME.env.example):$new"
 
-# systemd unit.
-install -m 644 -o root -g root "$SRC/systemd/$NAME.service" "$UNIT"
+echo "== systemd unit"
+install -m 644 -o root -g root "$HERE/systemd/$NAME.service" "/etc/systemd/system/$NAME.service"
 systemctl daemon-reload
-echo "Installed $UNIT"
 
-if systemctl is-active --quiet "$NAME"; then
+CHECK="sudo -u $NAME python3 $OPT/app/assistant.py --check"
+case $(systemctl show -p ActiveState --value "$NAME") in
+  inactive | "")
+    cat <<EOT
+
+Installed. Next:
+  1) Fill in what you want to use in $ETC/$NAME.env (see the README).
+  2) Check it all, without sending or saving anything:
+       $CHECK
+  3) Start it:  systemctl enable --now $NAME
+     Watch it:  journalctl -u $NAME -f
+EOT
+    ;;
+  *)
     systemctl restart "$NAME"
-    echo "It was running: restarted with the new code"
-else
-    echo "When the config is ready: systemctl enable --now $NAME"
-    echo "Then watch it with: journalctl -u $NAME -f"
-fi
+    sleep 3
+    if ! systemctl is-active --quiet "$NAME"; then
+      echo "!! $NAME does not start. The end of its log:" >&2
+      journalctl -u "$NAME" -n 10 --no-pager -o cat >&2
+      exit 1
+    fi
+    echo "$NAME was running: restarted with the new code. To check everything, without sending or saving anything:"
+    echo "  $CHECK"
+    ;;
+esac

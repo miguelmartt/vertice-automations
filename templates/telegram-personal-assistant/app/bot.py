@@ -1,7 +1,8 @@
 """The Telegram bot: long polling, only for TELEGRAM_CHAT_ID, one bot for the expense logger and read-it-later.
 
 How a message is routed:
-  /month or /mes      -> this month's expenses by category
+  /month or /mes      -> a month's expenses by category: this one, or the one that follows (/month 11)
+  /undo or /deshacer  -> deletes the last thing that was saved
   any other /command  -> help
   contains a link     -> read-it-later (the first http(s) link)
   anything else       -> an expense ("12 lunch"); if it has no amount, a hint
@@ -15,7 +16,7 @@ import telegram
 log = logging.getLogger("bot")
 
 URL = re.compile(r"https?://\S+", re.IGNORECASE)
-MONTH_COMMANDS = ("month", "mes")
+COMMANDS = {"month": "month", "mes": "month", "undo": "undo", "deshacer": "undo"}
 
 
 def clean_url(url):
@@ -40,10 +41,10 @@ def find_url(message):
 
 
 def route(text, url=None):
-    """What a message is for: "month", "help", "link" or "expense"."""
+    """What a message is for: "month", "undo", "help", "link" or "expense"."""
     if text.startswith("/"):
         command = text.split()[0][1:].split("@")[0].lower()  # /mes@my_bot -> mes
-        return "month" if command in MONTH_COMMANDS else "help"
+        return COMMANDS.get(command, "help")
     if url:
         return "link"
     return "expense" if text else "help"
@@ -52,7 +53,7 @@ def route(text, url=None):
 class Bot:
     """expenses and reading are None when those features are off. daily is [(job name, "HH:MM")] for /help."""
 
-    def __init__(self, tg, chat_id, t, expenses=None, reading=None, daily=(), store=None):
+    def __init__(self, tg, chat_id, t, expenses=None, reading=None, daily=(), store=None, undo=None):
         self.telegram = tg
         self.chat_id = str(chat_id)
         self.t = t
@@ -60,24 +61,26 @@ class Bot:
         self.reading = reading
         self.daily = list(daily)
         self.store = store
+        self.undo = undo
 
     def poll(self, stop):
-        """Answers messages until stop is set. The offset is saved, so a restart does not handle a
+        """Answers messages until stop is set. Its place is saved, so a restart does not handle a
         message twice (and does not log the same expense twice)."""
-        offset = self.store.get("telegram_offset", 0) if self.store is not None else 0
-        while not stop.is_set():
-            try:
-                updates = self.telegram.updates(offset, allowed=("message",))
-            except telegram.TelegramError as e:
-                log.warning("Could not get the messages: %s", e)
-                stop.wait(15)
-                continue
-            for update in updates:
-                offset = update["update_id"] + 1
-                if self.store is not None:
-                    self.store.set("telegram_offset", offset)
-                if "message" in update:
-                    self.handle(update["message"])
+        self.setup()
+        self.telegram.listen(self.update, stop, self.store, allowed=("message",))
+
+    def setup(self):
+        """The «/» command list in Telegram, with what is on. A failure only logs."""
+        names = (["month"] if self.expenses else []) + (["undo"] if self.undo else []) + ["help"]
+        try:
+            self.telegram.call("setMyCommands", {"commands": [
+                {"command": self.t("cmd_" + name), "description": self.t("desc_" + name)} for name in names]})
+        except telegram.TelegramError as e:
+            log.warning("Could not set the bot's command list: %s", e)
+
+    def update(self, update):
+        if "message" in update:
+            self.handle(update["message"])
 
     def handle(self, message):
         if str((message.get("chat") or {}).get("id")) != self.chat_id:
@@ -87,7 +90,8 @@ class Bot:
             reply = self.reply(message)
         except Exception as e:  # one bad message must not stop the bot
             log.exception("Could not handle a message")
-            reply = self.t("error", error=e)
+            # maybe: Google did not answer, so it may have saved it or not.
+            reply = self.t("error_maybe" if getattr(e, "maybe", False) else "error", error=e)
         try:
             self.telegram.send_long(self.chat_id, reply)
         except telegram.TelegramError as e:
@@ -100,7 +104,10 @@ class Bot:
         if kind == "help":
             return self.help()
         if kind == "month":
-            return self.expenses.month() if self.expenses else self.t("off_expenses")
+            which = " ".join(text.split()[1:])
+            return self.expenses.month(which) if self.expenses else self.t("off_expenses")
+        if kind == "undo":
+            return self.undo.undo() if self.undo else self.t("undo_nothing")
         if kind == "link":
             if not self.reading:
                 return self.t("off_reading")
@@ -120,6 +127,8 @@ class Bot:
             lines.append(self.t("help_expenses"))
         if self.reading:
             lines.append(self.t("help_reading"))
+        if self.undo:
+            lines.append(self.t("help_undo"))
         if self.daily:
             items = ", ".join(self.t("help_" + name, time=at) for name, at in self.daily)
             lines.append(self.t("help_daily", items=items))
