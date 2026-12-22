@@ -31,7 +31,8 @@ and run its `install.sh` again. In a clone from before 1.0.0 `git pull` stops be
 - **Changed**: a daily job that fails is tried again after 5 minutes, 15 minutes, 1 hour and 3 hours, and
   one whose time went by with the service stopped runs when it is back (`form-email-to-telegram` has no
   daily jobs).
-- **Fixed**: the night the clocks went back, an hourly job ran every 10 seconds for an hour.
+- **Fixed**: the night the clocks went back, an hourly job ran every 10 seconds for an hour. And if the clock of
+  the server was ahead when the service started, its jobs waited in silence until the date that it said.
 - **Fixed**: an answer from Telegram that was cut halfway took the whole service down until systemd
   started it again. Network problems and errors of Telegram or Gemini that pass are tried again.
 - **Fixed**: long messages are cut between lines and not in the middle of one, and what the service
@@ -87,7 +88,7 @@ and run its `install.sh` again. In a clone from before 1.0.0 `git pull` stops be
 - **New**: `/undo` deletes the last expense or link it saved, and `/month` takes any month (`/month 11`,
   `/month november`, `/month 2025-11`, `/month last`).
 - **Fixed**: `1.200` was saved as 1.2, `1.234,56` as 1.234 and `1'50` as 1, and in `2 coffees 3€` the amount
-  was 2.
+  was 2. With an amount that can be read in two ways, like `1 200 €`, it asks you to write it again.
 - **Fixed**: `/month` added euros and dollars together. Now each currency has its own total, and rows
   typed by hand in the sheet count too.
 - **Fixed**: a feed with many news left the others out of the digest, and one in an unusual encoding left you
@@ -112,13 +113,16 @@ and run its `install.sh` again. In a clone from before 1.0.0 `git pull` stops be
   one stays on the server: the same number is not sent twice, `--list` shows them and `--again` sends one
   again.
 - **New: a report for each client**, with a file in `/etc/agency-toolkit/reports/`. It compares visitors
-  and pageviews with the week before, and nobody gets the same one twice.
+  and pageviews with the week before, and nobody gets the same one twice. By hand, `report.py` takes
+  `--until` for the one of another week and `--to` for a single address.
 - **New in the monitor**: a text that the page must have (`Label|URL|text`), and an alert when a certificate
   is about to expire. That one is on by default (`UPTIME_CERT_DAYS=0` turns it off).
 - **Changed**: a site that fails is checked twice more before you are told. If it does not answer and neither
   does Telegram, it is the server that has no connection, and the site does not count as down.
 - **Fixed**: a site whose redirects went round in circles counted as up. So did, with Python 3.9 and 3.10,
   whatever was behind a 308 redirect.
+- **Fixed**: if the mail server refused one of several addresses, nothing said so. Now you are told which one,
+  and a report is tried again with it.
 - **Fixed**: the installer did not restart the service after an update, and it wiped the pages of the
   invoice and the report if you had restyled them. Yours now live in `/etc/agency-toolkit/`, and the
   installer moves them there.
