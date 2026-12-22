@@ -162,13 +162,13 @@ class BotTest(unittest.TestCase):
     def test_unreadable_expense_hints_at_links(self):
         bot = self.make()
         bot.handle(message("lunch"))
-        self.assertEqual(self.replies(), ["I couldn't read the amount. Write something like: 12 lunch\n"
+        self.assertEqual(self.replies(), ["I couldn't read the amount. Write something like «12 lunch», with no spaces inside the number.\n"
                                           "Or send me a link and I'll save it with a summary."])
 
     def test_unreadable_expense_without_read_it_later(self):
         bot = self.make(reading=False, language="es")
         bot.handle(message("comida"))
-        self.assertEqual(self.replies(), ["No he podido leer el importe. Escribe algo como: 12 comida"])
+        self.assertEqual(self.replies(), ["No he podido leer el importe. Escribe algo como «12 comida», sin espacios dentro del número."])
 
     def test_features_off(self):
         bot = self.make(expenses=False, reading=False)
