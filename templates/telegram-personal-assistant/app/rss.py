@@ -1,5 +1,6 @@
 """RSS (0.9x, 1.0, 2.0) and Atom parsing with xml.etree, and the headline list sent to Gemini."""
 
+import codecs
 import email.utils
 import html
 import html.entities
@@ -16,9 +17,10 @@ Item = namedtuple("Item", "title link date summary")
 RECENT = timedelta(hours=24)
 MAX_ITEMS = 40
 TAG = re.compile(r"<[^<>]+>")
-DOCTYPE = re.compile(rb"<!DOCTYPE[^>\[]*(?:\[.*?\]\s*)?>", re.DOTALL)
-ENTITY = re.compile(rb"&([A-Za-z][A-Za-z0-9]{1,30});")
 ENCODING = re.compile(rb"""\s*<\?xml\s[^>]*?encoding\s*=\s*["']\s*([\w.:-]+)""")
+PROLOG = re.compile(r"\s*(?:(?:<\?.*?\?>|<!--.*?-->)\s*)*", re.DOTALL)  # what there may be before the DOCTYPE
+DOCTYPE = re.compile(r"<!DOCTYPE[^>\[]*(?:\[.*?\]\s*)?>", re.DOTALL)
+ENTITY = re.compile(r"&([A-Za-z][A-Za-z0-9]{1,30});")
 
 DATE_TAGS = ("pubDate", "published", "date", "issued", "updated", "modified")  # by preference
 SUMMARY_TAGS = ("description", "summary", "content", "encoded")  # encoded = <content:encoded>
@@ -76,9 +78,23 @@ def _item(element):
 
 def _character(match):
     """&nbsp; -> &#160;. The five that XML knows, and the ones nobody knows, stay as they are."""
-    name = match.group(1).decode()
+    name = match.group(1)
     text = "" if name in ("amp", "lt", "gt", "quot", "apos") else html.entities.html5.get(name + ";", "")
-    return "".join(f"&#{ord(c)};" for c in text).encode() or match.group(0)
+    return "".join(f"&#{ord(c)};" for c in text) or match.group(0)
+
+
+def _decoded(data):
+    """The feed as text: Python knows more encodings than the XML parser, and by more names."""
+    match = ENCODING.match(data)
+    name = match.group(1).decode().lower() if match else "utf-8"
+    if data[:2] in (codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE):
+        name = "utf-16"
+    elif b"\0" in data[:2]:  # the same, without its mark
+        name = "utf-16-be" if data[:1] == b"\0" else "utf-16-le"
+    elif name.startswith("utf-16"):
+        name = "utf-8"  # it is not, if what it says could be read
+    # With a \0, the parser would guess the encoding again.
+    return web.decode(data, name).replace("\0", "").lstrip("\ufeff \t\r\n")
 
 
 def parse(data):
@@ -87,17 +103,15 @@ def parse(data):
     XML does not know the entities of HTML (&nbsp;, &eacute;…), but many feeds use them all the same. And a
     feed's own ones are not read: a few lines of them can take up all the memory.
     """
-    start = data.find(b"<!DOCTYPE")
-    match = DOCTYPE.match(data, start) if start >= 0 else None
+    text = _decoded(data)
+    start = PROLOG.match(text).end()
+    match = DOCTYPE.match(text, start)
     if match:
-        data = data[:start] + data[match.end():]
-    data = ENTITY.sub(_character, data)
-    match = ENCODING.match(data)
-    if match and match.group(1).lower() not in (b"utf-8", b"utf-16"):
-        # Python knows more encodings than the XML parser, and by more names.
-        data = web.decode(data, match.group(1).decode())
+        text = text[:start] + text[match.end():]
+    if text.startswith("<!DOCTYPE", PROLOG.match(text, start).end()):  # another one, or one that has no end
+        raise FeedError("not a valid feed: its DOCTYPE is wrong")
     try:
-        root = ET.fromstring(data)
+        root = ET.fromstring(ENTITY.sub(_character, text))
     except ET.ParseError as e:
         raise FeedError(f"not a valid feed: {e}") from None
     return [_item(el) for el in root.iter() if _name(el) in ("item", "entry")]

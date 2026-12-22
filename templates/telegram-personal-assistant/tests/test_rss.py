@@ -116,6 +116,20 @@ class ParseTest(unittest.TestCase):
         with self.assertRaises(rss.FeedError):
             rss.parse(bomb)
 
+    def test_no_way_round_for_entities(self):
+        feed = '<!DOCTYPE rss [<!ENTITY a "ha"><!ENTITY b "&a;&a;">]><rss><item><title>&b;</title></item></rss>'
+        for before in ("", "<!-- <!DOCTYPE rss> -->", "<?xml version='1.0'?><?x <!DOCTYPE rss> ?>", "<!DOCTYPE rss>",
+                       "<!DOCTYPE rss> <!-- x -->", " \n"):
+            for codec in ("utf-8", "utf-8-sig", "utf-16", "utf-16-le", "utf-16-be"):
+                with self.subTest(before=before, codec=codec), self.assertRaises(rss.FeedError):
+                    rss.parse((before + feed).encode(codec))
+
+    def test_a_page_inside_an_item(self):
+        """Its DOCTYPE is not the one of the feed."""
+        page = "<!DOCTYPE html><!ENTITY a><p>Hello</p>"
+        (item,) = rss.parse(f"<rss><item><description><![CDATA[{page}]]></description></item></rss>".encode())
+        self.assertEqual(item.summary, page)
+
     def test_not_a_feed(self):
         with self.assertRaises(rss.FeedError):
             rss.parse(b"<html><body>Not found</body>")
@@ -131,8 +145,12 @@ class ParseTest(unittest.TestCase):
         feed = "<?xml version='1.0' encoding=\"{}\"?><rss><item><title>{}</title></item></rss>"
         for name, codec, title in (("utf-8", "utf-8", "Año"), ("utf8", "utf-8", "Año"), ("UTF_8", "utf-8", "Año"),
                                    ("iso-8859-15", "iso-8859-15", "5 €"), ("gb2312", "gb2312", "新闻"),
-                                   ("Shift_JIS", "shift_jis", "ニュース"), ("no-such-one", "utf-8", "Año")):
-            self.assertEqual(rss.parse(feed.format(name, title).encode(codec))[0].title, title, name)
+                                   ("Shift_JIS", "shift_jis", "ニュース"), ("no-such-one", "utf-8", "Año"),
+                                   ("utf-8", "utf-8-sig", "Año"), ("utf-16", "utf-16", "Año"),
+                                   ("utf-16", "utf-16-le", "Año"), ("utf-16", "utf-16-be", "Año"),
+                                   ("utf-16", "utf-8", "Año")):  # the last one says that it is, and it is not
+            for blank in ("", "\n"):  # some have a blank line before all the rest
+                self.assertEqual(rss.parse((blank + feed.format(name, title)).encode(codec))[0].title, title, name)
         with self.assertRaises(rss.FeedError):
             rss.parse(feed.format("utf8", "<b>").encode())
 
