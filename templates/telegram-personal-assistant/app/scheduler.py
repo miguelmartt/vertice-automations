@@ -95,7 +95,7 @@ class Scheduler:
         last = time.time()
         while not stop.is_set():
             if time.time() < last:  # somebody set the clock back, and nothing can wait for the time that it was
-                due = {name: min(due[name], self._following(name, when)) for name, when, _ in self.jobs}
+                due = {name: min(due[name], when(self._now()).timestamp()) for name, when, _ in self.jobs}
             last = time.time()
             for name, when, job in self.jobs:
                 if time.time() >= due[name] and not stop.is_set():
@@ -123,16 +123,6 @@ class Scheduler:
                     return now.timestamp()
         return when(now).timestamp()
 
-    def _following(self, name, when):
-        """Timestamp of a job's next run once the clock has gone back."""
-        first = when(self._now())
-        if isinstance(when, daily_at):
-            # A day that is done with is not done again. More than one: it was the clock that was days ahead.
-            second, done = when(first), self.daily.get(name, {}).get("done", 0)
-            if first.timestamp() <= done < second.timestamp():
-                return second.timestamp()
-        return first.timestamp()
-
     def _turn(self, name, when, job):
         """Runs a job whose time has come. Returns the timestamp of its next run."""
         if not isinstance(when, daily_at):
@@ -140,8 +130,11 @@ class Scheduler:
             return when(self._now()).timestamp()
         # "slot" is the time it had to run at and "done" the last one that is over with. The try is
         # written down before running, so it counts even if the service does not survive it.
-        slot = when.last(self._now()).timestamp()
+        now = self._now()
+        slot, following = when.last(now).timestamp(), when(now).timestamp()
         seen = self.daily.get(name) or {}
+        if slot <= seen.get("done", 0) < following:
+            return following  # it was done with the clock ahead, or before starting with the clock behind
         tries = (seen.get("tries", 0) if seen.get("slot") == slot else 0) + 1
         self.daily[name] = {"done": seen.get("done", 0), "slot": slot, "tries": tries, "tried": time.time()}
         self._save()
