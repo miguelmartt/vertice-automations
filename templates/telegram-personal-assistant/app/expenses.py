@@ -12,8 +12,9 @@ from undo import Undo
 CURRENCIES = {"€": "€", "eur": "€", "euro": "€", "euros": "€", "£": "£", "gbp": "£",
               **dict.fromkeys(("$", "us$", "usd", "dollar", "dollars", "dólar", "dólares", "dolar", "dolares"), "$")}
 MARKS = "[.,'’´`]"  # what separates decimals or thousands: 1'50 is as good as 1,50
-CENTS = re.compile(r"(?<=\d)([€$£])(\d\d)(?!\w)")  # 1€50
-ONLY_CENTS = re.compile(r"(?<![\w.,])(\d\d?)\s*(?:c[ée]ntimos?|cts?|cents?)(?!\w)", re.I)  # 50 cents
+DATE = r"\d\d?\.\d\d?\.(?:\d\d){1,2}\b"  # 24.12.2026
+IN_CENTS = r"\s*(?:c[ée]ntimos?|cts|cents?)(?!\w)"
+ONLY_CENTS = re.compile(rf"(?<![\w.,'’´`])(\d{{1,3}}){IN_CENTS}", re.I)  # 50 cents
 MONTHS = {"ene": 1, "jan": 1, "feb": 2, "mar": 3, "abr": 4, "apr": 4, "may": 5, "jun": 6, "jul": 7, "ago": 8,
           "aug": 8, "sep": 9, "set": 9, "oct": 10, "nov": 11, "dic": 12, "dec": 12}
 LAST_MONTH = ("last", "previous", "anterior", "pasado")
@@ -56,11 +57,16 @@ def find_amount(text, currency):
     any_name = "|".join(re.escape(name) for name in sorted(names, key=len, reverse=True))
     # Not an amount: a number stuck to a letter (2x1, 1,5L, A12), a percentage, a time (21:30), a date (2/12) and
     # what a kilo or a litre costs (1,459€/l). After a symbol there can be a letter: 12€taxi.
-    pattern = re.compile(rf"(?<![\w.,])(?<!\d[:/])(?:({any_name})\s*)?(\d+(?:{MARKS}\d+)*)"
+    pattern = re.compile(rf"(?<![\w.,])(?<!\d[:/])(?:({any_name})\s*)?(?!{DATE})(\d+(?:{MARKS}\d+)*)"
                          rf"(?!{MARKS}\d|[:/]\d|\s*%|\s*(?:{any_name})\s*/\s*(?:kg|l|kilo|litro|litre|liter)\b)"
                          rf"(?:\s*({any_name})(?:(?<!\w)|(?!\w))|(?!\w))", re.I)
-    text, found = CENTS.sub(r",\2\1", text), []
-    text = ONLY_CENTS.sub(lambda m: f"0.{int(m[1]):02d}{currency}", text)
+    text, found = re.sub(r"(?<=\d)([€$£])(\d\d)(?!\w)", r",\2\1", text), []  # 1€50
+    text = re.sub(rf"({MARKS}\d\d?){IN_CENTS}", r"\1", text, flags=re.I)  # 0,50 céntimos: they are not cents
+    # 3 euros con 20 céntimos, 3€ 20 cts, 3 con 20 céntimos
+    text = re.sub(rf"(\d)\s*(?:({any_name})\s*(?:(?:y|con|and)\s+)?|(?:y|con|and)\s+)(\d\d?){IN_CENTS}",
+                  lambda m: f"{m[1]}'{int(m[3]):02d}{m[2] or ''}", text, flags=re.I)
+    if not any(match[1] or match[3] for match in pattern.finditer(text)):  # in "50 Cent concert 80€", it is a name
+        text = ONLY_CENTS.sub(lambda m: f"{int(m[1]) / 100:.2f}{currency}", text, count=1)
     for match in pattern.finditer(text):
         before, digits, after = match.groups()
         amount = number(digits)
@@ -70,9 +76,11 @@ def find_amount(text, currency):
         return None
     match, amount, its_currency = next((f for f in found if f[2]), found[0])
     before, after = text[:match.start()], text[match.end():]
-    # In "1 200 €", 200 would be wrong, and in "iPhone 15 900€" so would 15900.
-    if its_currency and (match[3] and re.match(r"\d{3}(?!\d)", match[2]) and re.search(r"(?<![\w.,:/-])\d{1,3}\s$", before)
-                         or match[1] and re.fullmatch(r"\d{1,3}", match[2]) and re.match(r"\s\d{3}(?!\d)", after)):
+    # In "1 200 €", 200 would be wrong, and in "iPhone 15 900€" so would 15900. Without a currency, the amount of
+    # "5 100 montaditos" is 5, but there is no such thing as 000 of something.
+    if (match[3] and re.match(r"\d{3}(?!\d)", match[2]) and re.search(r"(?<![\w.,:/-])\d{1,3}\s$", before)
+            or not match[3] and re.fullmatch(r"\d{1,3}", match[2])
+            and re.match(r"\s\d{3}(?!\w)" if match[1] else r"\s0\d\d(?!\w)", after)):
         return None
     return amount, its_currency or currency, before + " " + after
 

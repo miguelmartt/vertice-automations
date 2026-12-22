@@ -90,6 +90,7 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(amount("2 cafés 3,50€"), (3.5, "€", "cafés", "2 cafés"))
         self.assertEqual(amount("cena 24.12.2026 a las 21:30 45 euros"),
                          (45.0, "€", "cena", "cena 24.12.2026 a las 21:30"))
+        self.assertEqual(amount("2 entradas 24.12.2026 €18,50"), (18.5, "€", "entradas", "2 entradas 24.12.2026"))
 
     def test_a_number_stuck_to_a_word_is_not_the_amount(self):
         self.assertEqual(amount("2x1 pizza 12"), (12.0, "€", "pizza", "2x1 pizza"))
@@ -109,9 +110,11 @@ class ParseTest(unittest.TestCase):
             self.assertIsNone(parse(text, DAY, "€", "-"), text)
 
     def test_an_amount_with_a_space_inside_is_not_guessed(self):
-        for text in ("1 200 € alquiler", "coche 10 000€", "alquiler 1\xa0200,50\xa0€", "€1 200 rent", "iPhone 15 900€"):
+        for text in ("1 200 € alquiler", "coche 10 000€", "alquiler 1\xa0200,50\xa0€", "€1 200 rent", "iPhone 15 900€",
+                     "1 000 alquiler", "coche 10 000", "1 050,50 sofá"):
             self.assertIsNone(parse(text, DAY, "€", "-"), text)
         for text, expected in (("5 100 montaditos", 5), ("12€ 500 folios", 12), ("2 entradas 120€", 120), ("10 1200€ sofás", 1200),
+                               ("€12 500g café", 12), ("€3 250g mantequilla", 3),
                                ("a las 21:30 100€ cena", 100), ("3,5 120€ zapatos", 120)):
             self.assertEqual(amount(text)[0], expected, text)
 
@@ -121,7 +124,21 @@ class ParseTest(unittest.TestCase):
         for text in ("50 céntimos chicle", "50 centimos chicle", "chicle 50 cts", "50 cents chicle", "chicle 50cts"):
             self.assertEqual(amount(text), (0.5, "€", "chicle", "chicle"), text)
         self.assertEqual(amount("2 cafés 90 cts", currency="EUR"), (0.9, "EUR", "cafés", "2 cafés"))
-        self.assertEqual(amount("5 céntimos")[0], 0.05)
+        for text, expected in (("5 céntimos", 0.05), ("100 céntimos", 1), ("0'50 cts pan", 0.5), ("1'50 cts café", 1.5),
+                               ("80 CT scan", 80)):
+            self.assertEqual(amount(text)[0], expected, text)
+        self.assertEqual(amount("0,50 céntimos pan"), (0.5, "€", "pan", "pan"))
+
+    def test_euros_and_cents(self):
+        for text in ("3 euros con 20 céntimos pan", "3 euros y 20 céntimos pan", "3 euros 20 cts pan", "pan 3€ 20 cts",
+                     "pan 3€ y 20cts", "3 con 20 céntimos pan", "€3 and 20 cents pan"):
+            self.assertEqual(amount(text), (3.2, "€", "pan", "pan"), text)
+        self.assertEqual(amount("2 dollars 5 cents gum"), (2.05, "$", "gum", "gum"))
+        self.assertEqual(amount("alquiler 1.200 euros con 50 céntimos")[0], 1200.5)
+        # The cents of something else, or a name
+        self.assertEqual(amount("pan 1€ chicle 20 céntimos"), (1.0, "€", "pan", "pan chicle 20 céntimos"))
+        self.assertEqual(amount("50 céntimos pan 20 céntimos chicle"), (0.5, "€", "pan", "pan 20 céntimos chicle"))
+        self.assertEqual(amount("2 entradas 50 Cent 80€"), (80.0, "€", "entradas", "2 entradas 50 Cent"))
 
     def test_separators_around_the_note(self):
         self.assertEqual(amount("-12 - lunch,"), (12.0, "€", "lunch", "lunch"))

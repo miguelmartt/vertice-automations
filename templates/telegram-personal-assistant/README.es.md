@@ -58,9 +58,10 @@ hilo del programador                      hilo del bot: long polling de Telegram
   número que lleva la moneda al lado (`€`, `eur`, `euros`, `$`, `usd`, `dólares`, `£`, `gbp` o tu
   `EXPENSE_CURRENCY`), así que `2 cafés 3€` son 3 €; si ninguno la lleva, es el primer número, en
   `EXPENSE_CURRENCY`. `1.200` y `1,200` son mil doscientos, `1.234,56` y `1,234.56` son el mismo importe,
-  `1'50` y `1€50` son uno con cincuenta, y `50 céntimos` son 0,50. `1,5L`, `21%`, `21:30` y `2/12` no son
-  importes, y con `1 200 €`, que podrían ser 200, te pide que lo escribas de otra forma. El resto del texto
-  es la nota y su primera palabra, en minúsculas, la categoría. La fecha es la de hoy en tu zona horaria.
+  `1'50` y `1€50` son uno con cincuenta, `3 euros con 20 céntimos` son 3,20, y `50 céntimos`, 0,50. `1,5L`,
+  `21%`, `21:30` y `2/12` no son importes, y con `1 200 €`, que podrían ser 200, te pide que lo escribas de
+  otra forma. El resto del texto es la nota y su primera palabra, en minúsculas, la categoría. La fecha es la
+  de hoy en tu zona horaria.
 - **`/mes`** suma un mes por categoría, cada moneda por su lado: este mes, `/mes 11`, `/mes noviembre`,
   `/mes 2025-11` o `/mes anterior`. También cuentan las filas que escribas tú en la hoja, con fechas de
   verdad y con importes como `12,50 €` (uno negativo es una devolución); si hay un importe que no
