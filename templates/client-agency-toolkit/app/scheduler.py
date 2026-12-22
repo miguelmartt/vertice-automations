@@ -25,6 +25,7 @@ class daily_at:
 
     def __init__(self, hour, minute=0, weekday=None):
         self.hour, self.minute, self.weekday = hour, minute, weekday
+        self.period = (1 if weekday is None else 7) * 24 * HOUR
         # How late a run that was missed (the server was off, say) is still worth doing.
         self.grace = 12 * HOUR if weekday is None else 72 * HOUR
 
@@ -50,6 +51,7 @@ class Scheduler:
 
     Each is called once per change, not on every run, so a broken job does not flood the chat. If the
     message can't be sent, the next run tries again; a failure nobody was told about ends in silence.
+    A job that does several things may say which ones failed, in the .parts of its error: a new one is told.
 
     A daily job that fails is tried again a few times (RETRIES) before leaving it for its next day. With a
     State, nothing is lost in a restart either: a daily job whose time went by while the service was
@@ -63,7 +65,7 @@ class Scheduler:
         self.on_recovery = on_recovery
         self.state = state
         saved = (state.get("scheduler") if state else None) or {}
-        self.failing = dict(saved.get("failing", {}))  # {job: whether the user was told}
+        self.failing = dict(saved.get("failing", {}))  # {job: the parts of it that the user was told about}
         self.daily = dict(saved.get("daily", {}))  # {job: {"done", "slot", "tries", "tried"}}, see _turn
 
     def add(self, name, when, job):
@@ -75,8 +77,11 @@ class Scheduler:
             job()
         except Exception as e:
             log.exception("Job %r failed", name)
-            if not self.failing.get(name):
-                self.failing[name] = self._notify(self.on_failure, name, e)
+            parts, told = list(getattr(e, "parts", ["all"])), self.failing.get(name, [])
+            if not set(parts) <= set(told) and not self._notify(self.on_failure, name, e):
+                parts = []
+            if parts != told or name not in self.failing:
+                self.failing[name] = parts
                 self._save()
             return False
         if name in self.failing and (not self.failing[name] or self._notify(self.on_recovery, name)):
@@ -87,7 +92,14 @@ class Scheduler:
     def loop(self, stop):
         due = {name: self._first(name, when) for name, when, _ in self.jobs}
         self.failing = {name: told for name, told in self.failing.items() if name in due}  # not the ones now off
+        last = time.time()
         while not stop.is_set():
+            if time.time() < last:
+                # Somebody set the clock back. The daily jobs have their day; the others would wait until it is again
+                # the time it was.
+                due.update((name, when(self._now()).timestamp()) for name, when, _ in self.jobs
+                           if not isinstance(when, daily_at))
+            last = time.time()
             for name, when, job in self.jobs:
                 if time.time() >= due[name] and not stop.is_set():
                     due[name] = self._turn(name, when, job)
@@ -105,7 +117,8 @@ class Scheduler:
                 # The first time ever: nothing to catch up on.
                 self.daily[name] = {"done": slot}
                 self._save()
-            elif seen["done"] < slot and now.timestamp() - slot <= when.grace:
+            # Only if a whole turn went by: with another day or hour in the settings, the last one still counts.
+            elif slot - seen["done"] > when.period * 3 / 4 and now.timestamp() - slot <= when.grace:
                 # Not over and over if it is the job itself that brings the service down.
                 gave_up = seen.get("slot") == slot and seen.get("tries", 0) > len(RETRIES)
                 if not gave_up or now.timestamp() - seen.get("tried", 0) > HOUR:
