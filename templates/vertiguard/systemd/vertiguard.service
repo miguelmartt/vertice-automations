@@ -16,17 +16,28 @@ StateDirectoryMode=0700
 UMask=0077
 PrivateTmp=yes
 ProtectSystem=full
+ProtectControlGroups=yes
+DevicePolicy=closed
+RemoveIPC=yes
+# The bot can't see what the other users run. The probes, as root, can (CAP_SYS_PTRACE).
+ProtectProc=invisible
+# The part of root that sudo and the probes need: to change user, to get to any file and to see any process.
+# Root is left without the rest here: kernel modules, disks, mounts, the network, the clock...
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_SETPCAP CAP_AUDIT_WRITE CAP_SYS_RESOURCE CAP_SYS_NICE CAP_KILL
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_FSETID CAP_SYS_PTRACE
+# If "docker" is Podman here, it also needs CAP_SYS_ADMIN. Give it with "systemctl edit vertiguard": see the README.
 MemoryMax=512M
-TasksMax=128
+TasksMax=512
 # Only the hardening that keeps sudo working. The probes reach root through sudo, a setuid program,
-# so NoNewPrivileges= is out, and so is everything systemd turns it on with for a non-root User=:
-# SystemCallFilter=, SystemCallArchitectures=, RestrictAddressFamilies=, PrivateDevices=,
-# ProtectKernelTunables/Modules/Logs=, ProtectClock=, ProtectHostname=, RestrictNamespaces=,
-# RestrictRealtime=, RestrictSUIDSGID=, LockPersonality=, MemoryDenyWriteExecute=. An empty
-# CapabilityBoundingSet= would stop sudo from switching to root as well.
+# so NoNewPrivileges= is out, and so is everything that turns it on for a non-root User= in the systemd
+# of AlmaLinux 9 and Debian 12 (252; tried one by one): SystemCallFilter=, SystemCallArchitectures=,
+# RestrictAddressFamilies=, PrivateDevices=, ProtectKernelTunables/Modules/Logs=, ProtectClock=,
+# ProtectHostname=, RestrictNamespaces=, RestrictRealtime=, RestrictSUIDSGID=, LockPersonality=,
+# MemoryDenyWriteExecute=.
 # The probes run inside this sandbox too, so: ProtectSystem=full (not strict) leaves /var writable for
 # dnf's cache, there is no ProtectHome= because rclone keeps its config and refreshed tokens in /root,
-# and MemoryMax= and TasksMax= count the probes as well (dnf check-update is the hungriest).
+# and MemoryMax= and TasksMax= count the probes as well: dnf check-update is the hungriest, and docker and
+# rclone open dozens of threads each.
 
 [Install]
 WantedBy=multi-user.target
