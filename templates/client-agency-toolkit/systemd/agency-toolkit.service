@@ -1,5 +1,5 @@
 [Unit]
-Description=Agency toolkit: client uptime monitor and weekly analytics report
+Description=Agency toolkit (client uptime monitor, weekly reports, recurring invoices)
 After=network-online.target
 Wants=network-online.target
 
@@ -7,26 +7,38 @@ Wants=network-online.target
 Type=simple
 User=agency-toolkit
 Group=agency-toolkit
-ExecStart=/usr/bin/python3 /opt/agency-toolkit/app/toolkit.py /etc/agency-toolkit/agency-toolkit.env
+ExecStart=/usr/bin/python3 -s /opt/agency-toolkit/app/toolkit.py /etc/agency-toolkit/agency-toolkit.env
 Restart=always
 RestartSec=10
-# State (last status of each site) in /var/lib/agency-toolkit, passed as $STATE_DIRECTORY.
+# 78: a wrong setting. Trying again would not fix it; the log says which one.
+RestartPreventExitStatus=78
+# /var/lib/agency-toolkit: the history of the sites, who has each report and a copy of the invoices sent.
 StateDirectory=agency-toolkit
 StateDirectoryMode=0750
+UMask=0077
 Environment=PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+# A huge page can't take the server down with it.
+MemoryMax=256M
+CPUQuota=50%
 
-# Hardening: the service only reads its code and config and writes its state directory.
+# Hardening: it only needs to read its code and config, write its state and reach the network.
 NoNewPrivileges=yes
+CapabilityBoundingSet=
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
+ProtectKernelLogs=yes
 ProtectControlGroups=yes
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ProtectProc=invisible
 RestrictSUIDSGID=yes
+RestrictNamespaces=yes
 LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
 
 [Install]
 WantedBy=multi-user.target

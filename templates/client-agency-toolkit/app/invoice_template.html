@@ -19,6 +19,8 @@
   .totals { margin-top: 14px; width: 280px; margin-left: auto; }
   .totals td { border: none; padding: 4px 10px; }
   .grand { font-size: 16px; font-weight: 700; border-top: 2px solid #1a1a2e; }
+  .details { margin-top: 28px; }
+  .details p { margin: 0 0 12px; white-space: pre-line; }
   .foot { margin-top: 40px; font-size: 11px; }
 </style>
 </head>
@@ -37,7 +39,7 @@
   <div class="box client">
     <span class="muted">$bill_to</span><br>
     <strong>$client_name</strong>$client_taxid<br>
-    <span class="muted">$client_email</span>
+    $client_address<span class="muted">$client_email</span>
   </div>
   <table>
     <thead><tr><th>$col_item</th><th class="r">$col_qty</th><th class="r">$col_price</th><th class="r">$col_amount</th></tr></thead>
@@ -46,8 +48,10 @@
   <table class="totals">
     <tr><td>$subtotal_label</td><td class="r">$subtotal</td></tr>
     <tr><td>$tax_label</td><td class="r">$tax</td></tr>
+    $withholding_row
     <tr class="grand"><td>$total_label</td><td class="r">$total</td></tr>
   </table>
+  <div class="details">$details</div>
   <div class="foot muted">$footer</div>
 </body>
 </html>

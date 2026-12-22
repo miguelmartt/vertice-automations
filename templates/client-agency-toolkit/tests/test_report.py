@@ -1,18 +1,24 @@
+import contextlib
+import http.client
 import io
 import json
 import os
 import sys
+import tempfile
 import unittest
 import urllib.error
 import urllib.parse
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "app"))
 
+import files  # noqa: E402
 import messages  # noqa: E402
 import report  # noqa: E402
 from config import Config, ConfigError  # noqa: E402
+from mailer import MailError  # noqa: E402
+from state import State  # noqa: E402
 
 MONDAY = datetime(2026, 11, 2, 9, 0)
 
@@ -48,8 +54,11 @@ class FakeAPI:
         raise AssertionError(f"unexpected request {req.full_url}")
 
 
-def plausible_api(pages=None, sources=None):
+def plausible_api(pages=None, sources=None, before=(1000, 5000)):
     return FakeAPI([
+        (lambda r: "/aggregate" in r.full_url and "bounce_rate" not in r.full_url, {"results": {
+            "visitors": {"value": before[0]}, "pageviews": {"value": before[1]},
+        }}),
         (lambda r: "/aggregate" in r.full_url, {"results": {
             "visitors": {"value": 1234}, "pageviews": {"value": 4321},
             "bounce_rate": {"value": 47}, "visit_duration": {"value": 95},
@@ -64,9 +73,9 @@ def plausible_api(pages=None, sources=None):
 
 
 class PlausibleTest(unittest.TestCase):
-    def build(self, api, language="en", settings=PLAUSIBLE):
+    def build(self, api, language="en", settings=PLAUSIBLE, state=None):
         with mock.patch("urllib.request.urlopen", api):
-            return report.build(settings, messages.load(language), MONDAY)
+            return report.build(Config(settings, LANGUAGE=language), MONDAY, state)
 
     def test_report_html(self):
         subject, page, text = self.build(plausible_api())
@@ -76,21 +85,37 @@ class PlausibleTest(unittest.TestCase):
             self.assertIn(expected, page)
         self.assertIn("/blog/&lt;script&gt;alert(1)&lt;/script&gt;", page)
         self.assertNotIn("<script>", page)
+        self.assertNotIn("$", page)  # Every placeholder was filled.
         self.assertIn("Visitors: 1,234", text)
         self.assertIn("- Google: 500", text)
 
     def test_requests(self):
         api = plausible_api()
         self.build(api)
-        self.assertEqual(len(api.requests), 3)
-        first = api.requests[0]
+        self.assertEqual(len(api.requests), 4)
+        first, before = api.requests[:2]
         self.assertTrue(first.full_url.startswith("https://plausible.io/api/v1/stats/aggregate?"))
         self.assertEqual(first.get_header("Authorization"), "Bearer TEST_KEY")
         self.assertEqual(query(first), {
             "site_id": "example.com", "period": "custom", "date": "2026-10-26,2026-11-01",
             "metrics": "visitors,pageviews,bounce_rate,visit_duration",
         })
-        self.assertEqual(query(api.requests[1])["limit"], "5")
+        self.assertEqual((query(before)["date"], query(before)["metrics"]),
+                         ("2026-10-19,2026-10-25", "visitors,pageviews"))
+        self.assertEqual(query(api.requests[2])["limit"], "5")
+
+    def test_compared_with_the_days_before(self):
+        _, page, text = self.build(plausible_api())
+        self.assertIn("▲ 23%", page)  # 1000 -> 1234 visitors
+        self.assertIn("▼ 14%", page)  # 5000 -> 4321 pageviews
+        self.assertIn("▲ ▼ compared with the previous 7 days", page)
+        self.assertIn("Visitors: 1,234 (▲ 23%)\nPageviews: 4,321 (▼ 14%)\nBounce rate: 47%", text)
+        for before, shown in (((1234, 4321), ("= 0%", "= 0%")), ((0, 1), ("", "▲ 432000%"))):
+            _, page, _ = self.build(plausible_api(before=before))
+            for change in shown:
+                self.assertIn(f'<div class="c">{change}</div>', page)
+        _, page, text = self.build(plausible_api(before=(0, 0)))  # A new site: nothing to compare with.
+        self.assertNotIn("compared", page + text)
 
     def test_self_hosted_url_and_site_name(self):
         api = plausible_api()
@@ -117,13 +142,62 @@ class PlausibleTest(unittest.TestCase):
         self.assertIn("HTTP 401", str(raised.exception))
         self.assertNotIn("TEST_KEY", str(raised.exception))
 
+    def test_an_answer_cut_halfway(self):
+        with self.assertRaises(report.ReportError):
+            self.build(FakeAPI([(lambda r: True, http.client.IncompleteRead(b""))]))
+
     def test_send(self):
         with mock.patch("urllib.request.urlopen", plausible_api()), mock.patch.object(report.mailer, "send") as send:
-            report.send(Config(PLAUSIBLE, REPORT_TO="a@example.com, b@example.com"), messages.load("en"), MONDAY)
+            report.send(Config(PLAUSIBLE, REPORT_TO="a@example.com, b@example.com"), MONDAY)
         settings, to, subject, text, page = send.call_args[0]
         self.assertEqual(to, ["a@example.com", "b@example.com"])
         self.assertEqual(subject, "Weekly report — example.com")
         self.assertIn("<html", page)
+
+
+class AvailabilityTest(unittest.TestCase):
+    """The availability of the client's site, from what the uptime monitor has seen."""
+
+    build = PlausibleTest.build
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.state = State(os.path.join(tmp.name, "state.json"))
+        start = datetime(2026, 10, 28, 12, 0).timestamp()
+        self.state.set("uptime", {
+            "https://example.com": {"label": "Client A", "status": "up", "told": "up", "since": start + 720,
+                                    "days": {"2026-10-25": [288, 288], "2026-10-28": [288, 3], "2026-10-29": [288, 0]},
+                                    "outages": [[start, start + 720, "HTTP 503"]]},
+            "https://shop.example.org": {"label": "Shop <b>", "days": {"2026-10-29": [288, 0]}},
+            "https://old.example.com": {"label": "Client A", "days": {"2026-10-26": [288, 288]}, "watched": False},
+        })
+
+    def test_in_the_report(self):
+        settings = Config(PLAUSIBLE, REPORT_UPTIME="client a, shop <b>")
+        _, page, text = self.build(plausible_api(), settings=settings, state=self.state)
+        self.assertIn("<h3>Availability</h3>", page)
+        self.assertIn("<td>Client A</td><td class=\"r\">99.47% (1 outage, 12 min)</td>", page)
+        self.assertIn("<td>Shop &lt;b&gt;</td><td class=\"r\">100% (no outages)</td>", page)
+        self.assertIn("Availability\n- Client A: 99.47% (1 outage, 12 min)", text)
+        self.assertEqual(text.count("Client A"), 1)  # not its old address, which is no longer watched
+
+    def test_only_what_is_asked(self):
+        for uptime, state in (("", self.state), ("Client B", self.state), ("Client A", None)):
+            _, page, _ = self.build(plausible_api(), settings=Config(PLAUSIBLE, REPORT_UPTIME=uptime), state=state)
+            self.assertNotIn("Availability", page)
+
+    def test_a_template_of_your_own_without_it(self):
+        with mock.patch.object(files, "template", return_value="<p>$visitors</p>"), self.assertLogs("report", "WARNING"):
+            _, page, _ = self.build(plausible_api(), settings=Config(PLAUSIBLE, REPORT_UPTIME="Client A"),
+                                    state=self.state)
+        self.assertEqual(page, "<p>1,234</p>")
+
+    def test_a_mistake_in_a_template_of_your_own(self):
+        for own, problem in (("<p>$visitor</p>", "there is no $visitor"), ("\n<p>5 $</p>", "line 2, col 6")):
+            with mock.patch.object(files, "template", return_value=own), self.assertRaises(ConfigError) as raised:
+                self.build(plausible_api())
+            self.assertIn(problem, str(raised.exception))
 
 
 class UmamiTest(unittest.TestCase):
@@ -136,6 +210,8 @@ class UmamiTest(unittest.TestCase):
         REPORT_SITE_NAME="example.com",
     )
 
+    BEFORE = str(int(datetime(2026, 10, 19, tzinfo=timezone.utc).timestamp() * 1000))
+
     def api(self, old_umami=False):
         path_answer = (
             urllib.error.HTTPError("https://umami.example.com", 400, "Bad Request", {}, io.BytesIO())
@@ -143,6 +219,8 @@ class UmamiTest(unittest.TestCase):
         )
         return FakeAPI([
             (lambda r: "/auth/login" in r.full_url, {"token": "LOGIN_TOKEN"}),
+            (lambda r: "/websites/WEBSITE_ID/stats" in r.full_url and query(r)["startAt"] == self.BEFORE,
+             {"pageviews": 400, "visitors": 80}),
             (lambda r: "/websites/WEBSITE_ID/stats" in r.full_url, {
                 "pageviews": 300, "visitors": 100, "visits": 120, "bounces": 60, "totaltime": 7200,
                 "comparison": {},
@@ -163,13 +241,15 @@ class UmamiTest(unittest.TestCase):
         stats, page = self.build(api)
         self.assertEqual(stats["bounce_rate"], 50)
         self.assertEqual(stats["visit_duration"], 60)
-        for expected in ("300", "100", "50%", "1m 0s", "google.com", "(direct)"):
+        for expected in ("300", "100", "50%", "1m 0s", "google.com", "(direct)", "▲ 25%", "▼ 25%"):
             self.assertIn(expected, page)
         self.assertEqual(query(api.requests[0]), {
             "startAt": str(int(datetime(2026, 10, 26, tzinfo=timezone.utc).timestamp() * 1000)),
             "endAt": str(int(datetime(2026, 11, 2, tzinfo=timezone.utc).timestamp() * 1000) - 1),
         })
         self.assertEqual(api.requests[0].get_header("Authorization"), "Bearer TEST_KEY")
+        self.assertEqual(query(api.requests[1])["endAt"],
+                         str(int(datetime(2026, 10, 26, tzinfo=timezone.utc).timestamp() * 1000) - 1))
 
     def test_older_umami_uses_url_for_pages(self):
         stats, _ = self.build(self.api(old_umami=True))
@@ -185,6 +265,113 @@ class UmamiTest(unittest.TestCase):
         self.assertEqual(api.requests[1].get_header("Authorization"), "Bearer LOGIN_TOKEN")
 
 
+class ScheduledTest(unittest.TestCase):
+    """The report that the service sends: once to each address, whatever happens."""
+
+    SETTINGS = Config(PLAUSIBLE, REPORT_TO="a@example.com, b@example.com")
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = os.path.join(tmp.name, "state.json")
+
+    def send(self, when=MONDAY, answer=None, settings=SETTINGS, name="acme"):
+        """The addresses it goes to, None if it is not sent."""
+        send = mock.Mock(**answer if isinstance(answer, dict) and "side_effect" in answer else
+                         {"return_value": answer or {}})
+        with mock.patch("urllib.request.urlopen", plausible_api()), mock.patch.object(report.mailer, "send", send):
+            try:
+                report.send_scheduled(settings, name, when, State(self.path))
+            finally:
+                self.reference = send.call_args and send.call_args[1]["reference"]
+        return send.call_args and send.call_args[0][1]
+
+    def test_once_a_week(self):
+        self.assertEqual(self.send(), ["a@example.com", "b@example.com"])
+        self.assertEqual(self.reference, "report-acme-2026-11-01")
+        self.assertIsNone(self.send())
+        self.assertIsNone(self.send(MONDAY + timedelta(hours=3)))  # A retry, or a restart: the same week.
+        self.assertEqual(self.send(name="other"), ["a@example.com", "b@example.com"])
+        self.assertEqual(self.send(MONDAY + timedelta(days=7)), ["a@example.com", "b@example.com"])
+
+    def test_one_address_that_fails_is_the_only_one_tried_again(self):
+        with self.assertRaises(report.ReportError) as raised:
+            self.send(answer={"b@example.com": "450 Try later"})
+        self.assertEqual(str(raised.exception), "sent, but not to b@example.com (450 Try later)")
+        self.assertEqual(self.send(), ["b@example.com"])
+        self.assertIsNone(self.send())
+
+    def test_if_it_fails_it_is_sent_to_everybody_later(self):
+        with self.assertRaises(MailError):
+            self.send(answer={"side_effect": MailError("smtp.example.com:587: refused")})
+        self.assertEqual(self.send(), ["a@example.com", "b@example.com"])
+
+    def test_a_new_address_gets_it_too(self):
+        self.send()
+        settings = Config(PLAUSIBLE, REPORT_TO="a@example.com, c@example.com")
+        self.assertEqual(self.send(settings=settings), ["c@example.com"])
+
+    def test_a_full_disk(self):
+        state = State(self.path)
+        with mock.patch("state.os.replace", side_effect=OSError("No space left")), self.assertLogs("report", "ERROR"), \
+                mock.patch("urllib.request.urlopen", plausible_api()), mock.patch.object(report.mailer, "send") as send:
+            send.return_value = {}
+            report.send_scheduled(self.SETTINGS, "", MONDAY, state)
+            report.send_scheduled(self.SETTINGS, "", MONDAY, state)
+        self.assertEqual(send.call_count, 1)
+
+
+class ClientsTest(unittest.TestCase):
+    """A file for each client in the reports folder."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = tmp.name
+        self.write("agency-toolkit.env", REPORT_TO="first@example.com", REPORT_SITE_NAME="First", REPORT_UPTIME="First",
+                   PLAUSIBLE_SITE_ID="first.example", PLAUSIBLE_API_KEY="TEST_KEY", REPORT_DAY="friday", LANGUAGE="es")
+
+    def write(self, name, **settings):
+        with open(os.path.join(self.folder, name), "w", encoding="utf-8") as f:
+            f.writelines(f"{key}={value}\n" for key, value in settings.items())
+
+    def load(self):
+        return files.load(os.path.join(self.folder, "agency-toolkit.env"))
+
+    def test_no_folder(self):
+        self.assertEqual(report.clients(self.load()), [])
+
+    def test_its_own_settings_and_the_shared_ones(self):
+        os.mkdir(os.path.join(self.folder, "reports"))
+        self.write("reports/acme.env", REPORT_TO="client@acme.example", PLAUSIBLE_SITE_ID="acme.example", REPORT_DAY="monday")
+        self.write("reports/beta.env.off", REPORT_TO="client@beta.example")
+        ((name, settings),) = report.clients(self.load())
+        self.assertEqual(name, "acme")
+        self.assertEqual(settings, {"REPORT_TO": "client@acme.example", "PLAUSIBLE_SITE_ID": "acme.example",
+                                    "PLAUSIBLE_API_KEY": "TEST_KEY", "REPORT_DAY": "monday", "LANGUAGE": "es"})
+        self.assertEqual(settings.folder, self.folder)
+
+    def test_what_is_of_one_client_never_reaches_another(self):
+        os.mkdir(os.path.join(self.folder, "reports"))
+        self.write("reports/acme.env", REPORT_SITE_NAME="Acme")
+        ((_, settings),) = report.clients(self.load())
+        self.assertEqual(report.missing_settings(settings), ["PLAUSIBLE_SITE_ID", "REPORT_TO"])
+        self.assertEqual(settings.get_list("REPORT_UPTIME"), [])
+
+    def test_the_command(self):
+        os.mkdir(os.path.join(self.folder, "reports"))
+        self.write("reports/acme.env", PLAUSIBLE_SITE_ID="acme.example", REPORT_SITE_NAME="Acme")
+        out, main = io.StringIO(), os.path.join(self.folder, "agency-toolkit.env")
+        with mock.patch("urllib.request.urlopen", plausible_api()), mock.patch("logging.basicConfig"), \
+                contextlib.redirect_stdout(out), mock.patch.dict(os.environ, STATE_DIRECTORY=self.folder):
+            self.assertEqual(report.main(["--config", main, "--client", "acme", "--dry-run"]), 0)
+            self.assertIn("Informe semanal · Acme", out.getvalue())
+            for args, reason in ((["--client", "beta", "--dry-run"], "There is no"), (["--client", "acme"], "REPORT_TO")):
+                with self.assertLogs("report", "ERROR") as logs:
+                    self.assertEqual(report.main(["--config", main, *args]), 1)
+                self.assertIn(reason, logs.output[0])
+
+
 class SettingsTest(unittest.TestCase):
     def test_period_is_the_full_days_before_today(self):
         self.assertEqual(report.period(date(2026, 11, 2), 7), (date(2026, 10, 26), date(2026, 11, 1)))
@@ -195,6 +382,7 @@ class SettingsTest(unittest.TestCase):
     def test_schedule(self):
         self.assertEqual(report.schedule(Config()), (0, 9, 0))
         self.assertEqual(report.schedule(Config(REPORT_DAY="Friday", REPORT_TIME="17:30")), (4, 17, 30))
+        self.assertEqual(report.schedule(Config(REPORT_DAY="mon", REPORT_TIME="9:05")), (0, 9, 5))
         for bad in (Config(REPORT_DAY="someday"), Config(REPORT_TIME="25:00"), Config(REPORT_TIME="9")):
             with self.assertRaises(ConfigError):
                 report.schedule(bad)

@@ -1,5 +1,7 @@
 """Turns an HTML page into a PDF with a self-hosted Gotenberg (https://gotenberg.dev)."""
 
+import http.client
+import json
 import urllib.error
 import urllib.request
 import uuid
@@ -53,8 +55,23 @@ def html_to_pdf(base_url, page, boundary=None):
         detail = e.read().decode(errors="replace")[:300]
         e.close()
         raise GotenbergError(f"Gotenberg answered HTTP {e.code}: {detail}") from None
-    except OSError as e:
+    except (OSError, ValueError, http.client.HTTPException) as e:
         raise GotenbergError(f"Could not reach Gotenberg at {base_url}: {getattr(e, 'reason', e)}") from None
     if not pdf.startswith(b"%PDF"):
         raise GotenbergError("Gotenberg did not return a PDF")
     return pdf
+
+
+def check(base_url):
+    """Gotenberg is there and says that it is well. Nothing is converted."""
+    try:
+        with urllib.request.urlopen(base_url.rstrip("/") + "/health", timeout=10) as r:
+            status = json.load(r).get("status")
+    except urllib.error.HTTPError as e:  # 503 when Chromium does not work
+        e.close()
+        raise GotenbergError(f"{base_url} is not well: HTTP {e.code}") from None
+    except (OSError, ValueError, AttributeError, http.client.HTTPException) as e:
+        raise GotenbergError(f"no Gotenberg at {base_url}: {getattr(e, 'reason', e)}") from None
+    if status != "up":
+        raise GotenbergError(f"{base_url} says that it is {status}")
+    return f"working at {base_url}"

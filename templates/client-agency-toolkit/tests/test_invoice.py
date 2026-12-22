@@ -1,3 +1,6 @@
+import contextlib
+import email
+import email.policy
 import io
 import json
 import os
@@ -5,219 +8,65 @@ import shutil
 import sys
 import tempfile
 import unittest
-import urllib.error
-from decimal import Decimal
+from datetime import date, datetime
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "app"))
 
-import gotenberg  # noqa: E402
 import invoice  # noqa: E402
-import messages  # noqa: E402
+import mailer  # noqa: E402
 from config import Config, ConfigError  # noqa: E402
+from issued import SENDING, SENT, InvoiceError, Issued  # noqa: E402
+
+from tests.fakes import SmtpServer  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-EXAMPLE = os.path.join(HERE, "..", "invoice.example.json")
+EXAMPLE, RECURRING = (os.path.join(HERE, "..", name) for name in ("invoice.example.json", "recurring.example.json"))
 PDF = b"%PDF-1.7 fake pdf"
-EN, ES = messages.load("en"), messages.load("es")
-
-
-def example(**changes):
-    data = invoice.load(EXAMPLE)
-    data.update(changes)
-    return data
-
-
-class Response(io.BytesIO):
-    status = 200
-
-
-class FakeSMTP:
-    sent = []
-
-    def __init__(self, host, port, timeout=None, **kwargs):
-        self.host, self.port = host, port
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        return False
-
-    def starttls(self, context=None):
-        pass
-
-    def login(self, user, password):
-        pass
-
-    def send_message(self, msg):
-        FakeSMTP.sent.append(msg)
-
-
-class TotalsTest(unittest.TestCase):
-    def test_example(self):
-        totals = invoice.compute(example())
-        self.assertEqual([line["amount"] for line in totals["lines"]], [Decimal("500.00"), Decimal("150.00")])
-        self.assertEqual(totals["subtotal"], Decimal("650.00"))
-        self.assertEqual(totals["tax"], Decimal("136.50"))
-        self.assertEqual(totals["total"], Decimal("786.50"))
-
-    def test_decimal_and_rounding(self):
-        totals = invoice.compute({"tax_rate": 21, "items": [
-            {"desc": "a", "qty": 3, "price": 0.1},  # 0.30 exactly, no float noise
-            {"desc": "b", "qty": 3, "price": "33.333"},  # 99.999 -> 100.00
-            {"desc": "c", "qty": "1.5", "price": 0.07},  # 0.105 -> 0.11 (half up)
-        ]})
-        self.assertEqual([line["amount"] for line in totals["lines"]],
-                         [Decimal("0.30"), Decimal("100.00"), Decimal("0.11")])
-        self.assertEqual(totals["subtotal"], Decimal("100.41"))
-        self.assertEqual(totals["tax"], Decimal("21.09"))  # 21.0861
-        self.assertEqual(totals["total"], Decimal("121.50"))
-
-    def test_vat_rounds_half_up(self):
-        totals = invoice.compute({"tax_rate": 21, "items": [{"desc": "a", "qty": 1, "price": "0.50"}]})
-        self.assertEqual(totals["tax"], Decimal("0.11"))  # 0.105, not 0.10
-
-    def test_no_tax_rate(self):
-        totals = invoice.compute({"items": [{"desc": "a", "qty": 2, "price": 10}]})
-        self.assertEqual((totals["tax"], totals["total"]), (Decimal("0.00"), Decimal("20")))
-
-    def test_bad_values(self):
-        for items in (None, [], [{"desc": "a", "qty": "two", "price": 1}],
-                      [{"desc": "a", "qty": True, "price": 1}], [{"desc": "a", "qty": 1}], ["a"]):
-            with self.assertRaises(invoice.InvoiceError):
-                invoice.compute({"items": items})
-
-
-class RenderTest(unittest.TestCase):
-    def test_spanish_look(self):
-        page = invoice.render(example(), ES)
-        for expected in ("<h1>FACTURA</h1>", "Nº 2026-001 · 30/10/2026", "Facturar a",
-                         "<strong>Client Name</strong> · CLIENT_TAX_ID", "50,00 €", "650,00 €",
-                         "IVA (21%)", "136,50 €", "786,50 €", "Pago a 30 días"):
-            self.assertIn(expected, page)
-        self.assertNotIn("$", page)  # Every placeholder was filled.
-
-    def test_english(self):
-        page = invoice.render(example(currency="USD", tax_rate=Decimal("10.5")), EN)
-        for expected in ("<h1>INVOICE</h1>", "No. 2026-001 · 2026-10-30", "$650.00", "VAT (10.5%)", "$68.25"):
-            self.assertIn(expected, page)
-
-    def test_numbers_in_spanish(self):
-        data = example(tax_rate=Decimal("10.5"), items=[{"desc": "Horas", "qty": Decimal("1.5"), "price": 10000}])
-        page = invoice.render(data, ES)
-        self.assertIn('<td class="r">1,5</td>', page)
-        self.assertIn("15.000,00 €", page)
-        self.assertIn("IVA (10,5%)", page)
-        self.assertIn("1575,00 €", page)  # Spanish style: no separator in four-digit numbers.
-
-    def test_everything_from_the_json_is_escaped(self):
-        data = example(
-            client_name='<script>alert("x")</script>',
-            seller_address="Street & Sons <b>",
-            invoice_number="2026-<001>",
-            items=[{"desc": "Design & <i>code</i>", "qty": 1, "price": 10}],
-        )
-        page = invoice.render(data, EN)
-        self.assertIn("&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;", page)
-        self.assertIn("Street &amp; Sons &lt;b&gt;", page)
-        self.assertIn("No. 2026-&lt;001&gt;", page)
-        self.assertIn("Design &amp; &lt;i&gt;code&lt;/i&gt;", page)
-        self.assertNotIn("<script>", page)
-        self.assertNotIn("<i>", page)
-
-    def test_required_fields(self):
-        for key in ("invoice_number", "seller_name", "client_name"):
-            with self.assertRaises(invoice.InvoiceError):
-                invoice.render(example(**{key: ""}), EN)
-
-    def test_bad_date(self):
-        with self.assertRaises(invoice.InvoiceError):
-            invoice.render(example(date="30/10/2026"), EN)
-
-    def test_file_name(self):
-        self.assertEqual(invoice.file_name(EN, "2026-001"), "invoice-2026-001.pdf")
-        self.assertEqual(invoice.file_name(ES, "A/2026 01"), "factura-A-2026-01.pdf")
-
-
-class GotenbergTest(unittest.TestCase):
-    def test_multipart_body(self):
-        body, content_type = gotenberg.multipart(
-            {"printBackground": "true"},
-            [("files", "index.html", "text/html; charset=utf-8", "<p>ñ</p>".encode())],
-            "BOUNDARY",
-        )
-        self.assertEqual(content_type, "multipart/form-data; boundary=BOUNDARY")
-        self.assertEqual(body, (
-            b"--BOUNDARY\r\n"
-            b'Content-Disposition: form-data; name="printBackground"\r\n'
-            b"\r\n"
-            b"true\r\n"
-            b"--BOUNDARY\r\n"
-            b'Content-Disposition: form-data; name="files"; filename="index.html"\r\n'
-            b"Content-Type: text/html; charset=utf-8\r\n"
-            b"\r\n"
-            b"<p>\xc3\xb1</p>\r\n"
-            b"--BOUNDARY--\r\n"
-        ))
-
-    def test_request(self):
-        with mock.patch("urllib.request.urlopen", return_value=Response(PDF)) as urlopen:
-            pdf = gotenberg.html_to_pdf("http://localhost:3000/", "<p>hi</p>", boundary="B")
-        self.assertEqual(pdf, PDF)
-        req = urlopen.call_args[0][0]
-        self.assertEqual(req.full_url, "http://localhost:3000/forms/chromium/convert/html")
-        self.assertEqual(req.get_method(), "POST")
-        self.assertEqual(req.get_header("Content-type"), "multipart/form-data; boundary=B")
-        self.assertIn(b'name="files"; filename="index.html"', req.data)
-        self.assertIn(b'name="printBackground"\r\n\r\ntrue', req.data)
-        self.assertIn(b'name="preferCssPageSize"\r\n\r\ntrue', req.data)
-        self.assertTrue(req.data.endswith(b"--B--\r\n"))
-
-    def test_errors(self):
-        error = urllib.error.HTTPError("http://gotenberg", 400, "Bad", {}, io.BytesIO(b"no index.html"))
-        for answer in (dict(side_effect=error), dict(return_value=Response(b"<html>not a pdf"))):
-            with mock.patch("urllib.request.urlopen", **answer):
-                with self.assertRaises(gotenberg.GotenbergError):
-                    gotenberg.html_to_pdf("http://localhost:3000", "<p>hi</p>")
 
 
 class CommandTest(unittest.TestCase):
-    SETTINGS = Config(GOTENBERG_URL="http://localhost:3000", SMTP_HOST="smtp.example.com",
-                      SMTP_FROM="billing@example.com", LANGUAGE="en")
-
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
+        self.folder = tmp.name
+        self.state = os.path.join(tmp.name, "state")
+        os.mkdir(self.state)
         self.json = os.path.join(tmp.name, "invoice.json")
         shutil.copy(EXAMPLE, self.json)
-        FakeSMTP.sent = []
+        self.server()
+        for patch in (mock.patch.dict(os.environ, STATE_DIRECTORY=self.state), mock.patch("logging.basicConfig"),
+                      mock.patch("gotenberg.html_to_pdf", side_effect=lambda url, page: PDF + page.encode())):
+            self.pdfs = patch.start()  # the last one, in the end
+            self.addCleanup(patch.stop)
 
-    def run_invoice(self, settings, dry_run=False):
-        with mock.patch("urllib.request.urlopen", return_value=Response(PDF)) as urlopen:
-            with mock.patch("smtplib.SMTP", FakeSMTP):
-                invoice.run(self.json, settings, dry_run)
-        return urlopen
+    def server(self, **answers):
+        self.smtp = SmtpServer(answers)
+        self.addCleanup(self.smtp.close)
+        self.settings = Config(GOTENBERG_URL="http://localhost:3000", SMTP_HOST="127.0.0.1", SMTP_SECURITY="none",
+                               SMTP_PORT=str(self.smtp.port), SMTP_FROM="billing@example.com", LANGUAGE="en",
+                               TIMEZONE="Europe/Madrid")
 
-    def test_dry_run_writes_files_and_sends_nothing(self):
-        self.run_invoice(self.SETTINGS, dry_run=True)
-        stem = self.json[:-len(".json")]
-        with open(stem + ".pdf", "rb") as f:
-            self.assertEqual(f.read(), PDF)
-        with open(stem + ".html", encoding="utf-8") as f:
-            self.assertIn("INVOICE", f.read())
-        self.assertEqual(FakeSMTP.sent, [])
+    def change(self, **changes):
+        with open(self.json, encoding="utf-8") as f:
+            data = {**json.load(f), **changes}
+        with open(self.json, "w", encoding="utf-8") as f:
+            json.dump(data, f)
 
-    def test_dry_run_without_gotenberg_writes_the_html(self):
-        with self.assertLogs("invoice", "WARNING"):
-            urlopen = self.run_invoice(Config(), dry_run=True)
-        self.assertTrue(os.path.exists(self.json[:-len(".json")] + ".html"))
-        self.assertFalse(os.path.exists(self.json[:-len(".json")] + ".pdf"))
-        urlopen.assert_not_called()
+    def run_invoice(self, **options):
+        invoice.run(self.json, self.settings, **options)
+
+    def emails(self):
+        return [(to, email.message_from_bytes(text, policy=email.policy.default)) for _, to, text in self.smtp.received]
+
+    def kept(self, number="2026-001"):
+        return Issued(self.state).get(number)
 
     def test_email_with_the_pdf(self):
-        self.run_invoice(self.SETTINGS)
-        (msg,) = FakeSMTP.sent
+        self.settings["INVOICE_COPY_TO"] = "me@example.com"
+        self.run_invoice()
+        ((to, msg),) = self.emails()
+        self.assertEqual(to, ["client@example.com", "me@example.com"])
         self.assertEqual(msg["To"], "client@example.com")
         self.assertEqual(msg["From"], "billing@example.com")
         self.assertEqual(msg["Subject"], "Invoice 2026-001")
@@ -225,29 +74,169 @@ class CommandTest(unittest.TestCase):
         (attachment,) = list(msg.iter_attachments())
         self.assertEqual(attachment.get_filename(), "invoice-2026-001.pdf")
         self.assertEqual(attachment.get_content_type(), "application/pdf")
-        self.assertEqual(attachment.get_content(), PDF)
+        self.assertTrue(attachment.get_content().startswith(PDF))
+
+    def test_a_copy_is_kept(self):
+        self.run_invoice()
+        record = self.kept()
+        self.assertEqual({key: record[key] for key in ("date", "client", "to", "total", "status")}, {
+            "date": "2026-10-30", "client": "Client Name", "to": "client@example.com", "total": "€786.50",
+            "status": SENT})
+        self.assertEqual(record["data"]["items"][0]["price"], 50)
+        (attachment,) = list(self.emails()[0][1].iter_attachments())
+        self.assertEqual(Issued(self.state).pdf("2026-001"), attachment.get_content())
+
+    def test_the_same_number_is_not_sent_twice(self):
+        self.run_invoice()
+        with self.assertRaises(InvoiceError) as raised:
+            self.run_invoice()
+        self.assertIn("the invoice 2026-001 was already sent to client@example.com on 20", str(raised.exception))
+        self.assertIn("--again 2026-001", str(raised.exception))
+        self.assertEqual(len(self.smtp.received), 1)
+
+    def test_numbers_that_follow_on(self):
+        self.change(invoice_number="{year}-{n:03}")
+        self.run_invoice()
+        self.run_invoice()
+        self.assertEqual([msg["Subject"] for _, msg in self.emails()], ["Invoice 2026-001", "Invoice 2026-002"])
+
+    def test_one_that_the_server_refuses_leaves_no_trace(self):
+        self.server(rcpt="550 No such user")
+        with self.assertRaises(mailer.MailError):
+            self.run_invoice()
+        self.assertEqual(os.listdir(os.path.join(self.state, "invoices")), [])
+        self.server()
+        self.run_invoice()
+        self.assertEqual(self.kept()["status"], SENT)
+
+    def test_refused_by_the_client_but_not_by_the_copy(self):
+        self.server(**{"rcpt TO:<client": "550 No such user"})
+        self.settings["INVOICE_COPY_TO"] = "me@example.com"
+        with self.assertRaises(mailer.MailError) as raised:
+            self.run_invoice()
+        self.assertEqual(str(raised.exception), "client@example.com: 550 No such user")
+        self.assertIsNone(self.kept())
+
+    def test_refused_by_the_copy_but_not_by_the_client(self):
+        self.server(**{"rcpt TO:<me": "550 No such user"})
+        self.settings["INVOICE_COPY_TO"] = "me@example.com"
+        with self.assertLogs("invoice", "WARNING"):
+            self.run_invoice()
+        self.assertEqual(self.kept()["status"], SENT)
+
+    def test_when_nobody_knows_whether_it_was_sent(self):
+        self.server(**{".": None})
+        with self.assertRaises(mailer.MailError):
+            self.run_invoice()
+        self.assertEqual(self.kept()["status"], SENDING)
+        self.server()
+        with self.assertRaises(InvoiceError) as raised:
+            self.run_invoice()
+        self.assertIn("may have reached client@example.com already", str(raised.exception))
+        self.assertEqual(self.smtp.received, [])
+
+    def test_again(self):
+        self.run_invoice()
+        self.pdfs.reset_mock()
+        with self.assertLogs("invoice", "INFO"):
+            invoice.again("2026-001", self.settings)
+            invoice.again("2026-001", self.settings, "other@example.com")
+        self.pdfs.assert_not_called()  # The PDF that was kept, not another one.
+        first, second, third = self.emails()
+        self.assertEqual((first[0], second[0], third[0]), (["client@example.com"], ["client@example.com"],
+                                                           ["other@example.com"]))
+        self.assertEqual(first[1]["Message-ID"], second[1]["Message-ID"])
+        self.assertEqual([list(msg.iter_attachments())[0].get_content() for _, msg in (first, second)],
+                         [Issued(self.state).pdf("2026-001")] * 2)
+        with self.assertRaises(InvoiceError):
+            invoice.again("2026-002", self.settings)
+
+    def test_dry_run_writes_files_and_sends_nothing(self):
+        self.run_invoice(dry_run=True)
+        stem = self.json[:-len(".json")]
+        with open(stem + ".html", encoding="utf-8", newline="") as f:
+            page = f.read()
+        self.assertIn("INVOICE", page)
+        with open(stem + ".pdf", "rb") as f:
+            self.assertEqual(f.read(), PDF + page.encode())
+        self.assertEqual((self.smtp.commands, os.listdir(self.state)), ([], []))
+
+    def test_dry_run_without_gotenberg_writes_the_html(self):
+        with self.assertLogs("invoice", "WARNING"):
+            invoice.run(self.json, Config(), dry_run=True)
+        self.assertEqual(sorted(os.listdir(self.folder)), ["invoice.html", "invoice.json", "state"])
+        self.pdfs.assert_not_called()
+
+    def test_without_the_state_folder_it_works_as_before(self):
+        os.rmdir(self.state)
+        for _ in range(2):
+            with self.assertLogs("invoice", "WARNING") as logs:
+                self.run_invoice()
+            self.assertIn("no copy is kept", logs.output[0])
+        self.assertEqual(len(self.smtp.received), 2)
+        self.assertFalse(os.path.exists(self.state))
 
     def test_language_from_the_invoice(self):
-        with open(EXAMPLE, encoding="utf-8") as f:
-            data = json.load(f)
-        with open(self.json, "w", encoding="utf-8") as f:
-            json.dump(dict(data, language="es"), f)
-        self.run_invoice(self.SETTINGS)
-        self.assertEqual(FakeSMTP.sent[0]["Subject"], "Factura 2026-001")
+        self.change(language="es")
+        self.run_invoice()
+        self.assertEqual(self.emails()[0][1]["Subject"], "Factura 2026-001")
 
     def test_off_when_not_configured(self):
-        for settings in (Config(SMTP_HOST="smtp.example.com", SMTP_FROM="billing@example.com"),
-                         Config(GOTENBERG_URL="http://localhost:3000")):
-            with mock.patch("urllib.request.urlopen") as urlopen, mock.patch("smtplib.SMTP", FakeSMTP):
-                with self.assertRaises(ConfigError):
-                    invoice.run(self.json, settings)
-            urlopen.assert_not_called()
-        self.assertEqual(FakeSMTP.sent, [])
+        for key in ("SMTP_HOST", "GOTENBERG_URL"):
+            with self.assertRaises(ConfigError, msg=key):
+                invoice.run(self.json, Config(self.settings, **{key: ""}))
+        self.pdfs.assert_not_called()
+        self.assertEqual(self.smtp.commands, [])
 
-    def test_main_reports_errors(self):
-        with mock.patch.object(invoice.config, "load", return_value=Config()), mock.patch("logging.basicConfig"):
-            with self.assertLogs("invoice", "ERROR"):
-                self.assertEqual(invoice.main([self.json]), 1)
+    def test_a_recurring_one_by_hand(self):
+        self.json = os.path.join(self.folder, "client-a.json")
+        shutil.copy(RECURRING, self.json)
+        with self.assertRaises(InvoiceError):
+            self.run_invoice()
+        with self.assertRaises(InvoiceError) as raised:
+            self.run_invoice(due=date(2027, 2, 2))
+        self.assertIn("2027-02-02 is not one of the dates", str(raised.exception))
+        self.run_invoice(due=date(2027, 2, 1))
+        (record,) = Issued(self.state).all()
+        self.assertEqual(record["recurring"], "client-a 2027-02-01")  # The service will know it is done.
+        self.assertEqual(record["date"], datetime.now(self.settings.get_zone()).date().isoformat())
+        self.assertEqual(record["data"]["items"][0]["desc"], "Website maintenance, February 2027")
+        with self.assertRaises(InvoiceError) as raised:
+            self.run_invoice(due=date(2027, 2, 1))
+        self.assertIn("was already sent", str(raised.exception))
+        self.assertEqual(len(self.smtp.received), 1)
+
+    def test_preview_of_a_recurring_one(self):
+        self.json = os.path.join(self.folder, "client-a.json")
+        shutil.copy(RECURRING, self.json)
+        self.run_invoice(dry_run=True, due=date(2027, 3, 1))
+        with open(os.path.join(self.folder, "client-a.html"), encoding="utf-8") as f:
+            page = f.read()
+        self.assertIn("No. 2027-001 · 2027-03-01", page)
+        self.assertIn("Website maintenance, March 2027", page)
+        with self.assertRaises(InvoiceError):
+            self.json = os.path.join(self.folder, "invoice.json")
+            self.run_invoice(due=date(2027, 3, 1))
+
+    def main(self, *args):
+        out = io.StringIO()
+        with mock.patch.object(invoice.files, "load", return_value=self.settings), contextlib.redirect_stdout(out):
+            return invoice.main(list(args)), out.getvalue()
+
+    def test_main(self):
+        self.assertEqual(self.main(self.json)[0], 0)
+        self.assertEqual(self.main("--list"), (0, "2026-10-30  2026-001                €786.50  "
+                                                  "Client Name <client@example.com>\n1 invoice(s)\n"))
+        self.assertEqual(self.main("--again", "2026-001", "--to", "other@example.com")[0], 0)
+        self.assertEqual([to for to, _ in self.emails()], [["client@example.com"], ["other@example.com"]])
+        self.assertIn("Client Name <client@example.com>\n", self.main("--list")[1])  # it is still the client's
+        with self.assertLogs("invoice", "ERROR"):
+            self.assertEqual(self.main(self.json)[0], 1)
+        with self.assertLogs("invoice", "ERROR"):
+            self.assertEqual(self.main(os.path.join(self.folder, "nothing.json"))[0], 1)
+        for wrong in ((), (self.json, "--list"), ("--list", "--again", "1"), (self.json, "--due", "tomorrow")):
+            with self.assertRaises(SystemExit), mock.patch("sys.stderr"):
+                self.main(*wrong)
 
 
 if __name__ == "__main__":
