@@ -4,6 +4,8 @@ Texts are Telegram HTML: values that come from the server are escaped by the cal
 Keys ending in _1 / _n are the singular and plural of the same text (see plural()).
 """
 
+from config import ConfigError
+
 TEXTS = {
     "en": {
         # Dates and durations
@@ -361,7 +363,7 @@ _language = "en"
 def set_language(code):
     global _language
     if code not in TEXTS:
-        raise ValueError(f"LANGUAGE must be one of {', '.join(TEXTS)}, not {code!r}")
+        raise ConfigError(f"LANGUAGE must be one of {', '.join(TEXTS)}, not {code!r}")
     _language = code
 
 

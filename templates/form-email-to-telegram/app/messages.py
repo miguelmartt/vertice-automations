@@ -1,5 +1,7 @@
 """Every text this template sends, in English and Spanish. LANGUAGE=en|es in the config file."""
 
+from config import ConfigError
+
 TEXTS = {
     "en": {
         "title_site": "📬 New contact from {site}",
@@ -34,7 +36,7 @@ _language = "en"
 def set_language(code):
     global _language
     if code not in TEXTS:
-        raise ValueError(f"LANGUAGE must be one of {', '.join(TEXTS)}, not {code!r}")
+        raise ConfigError(f"LANGUAGE must be one of {', '.join(TEXTS)}, not {code!r}")
     _language = code
 
 
