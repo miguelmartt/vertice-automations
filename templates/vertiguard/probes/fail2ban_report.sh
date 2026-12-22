@@ -24,7 +24,7 @@ log=$(fail2ban-client get logtarget 2>/dev/null | grep -oE '/[^[:space:]]+' | he
 cutoff=$(date -d '24 hours ago' '+%F %T')
 if [ -n "$log" ]; then
   # And the one it has just been rotated to: fail2ban.log.1, or fail2ban.log-20261030 in the RHEL family.
-  bans=$(find "${log%/*}" -maxdepth 1 -name "${log##*/}*" ! -name '*.gz' -mmin -1441 -exec cat {} + 2>/dev/null \
+  bans=$(find -L "${log%/*}" -maxdepth 1 -name "${log##*/}*" ! -name '*.gz' -mmin -1441 -exec cat {} + 2>/dev/null \
     | awk -v c="$cutoff" '/\] Ban / && ($1 " " substr($2, 1, 8)) >= c')
 else
   bans=$(journalctl -u fail2ban --since "24 hours ago" --no-pager -o cat 2>/dev/null | grep -F '] Ban ')
