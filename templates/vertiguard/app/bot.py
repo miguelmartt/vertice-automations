@@ -118,13 +118,13 @@ class Bot:
             log.warning("%s", e)
 
     def answer(self, button, text=None):
-        """Stops the spinner of a button that was pressed. False if it was pressed too long ago: while the
-        server was off or without network, for example. Telegram keeps the presses for a day."""
+        """Stops the spinner of a button that was pressed. Returns whether Telegram took it. It does not if it was
+        pressed too long ago, while the server was off or without network, for example: it keeps them for a day."""
         try:
             self.tg.call("answerCallbackQuery", {"callback_query_id": button["id"], **({"text": text} if text else {})})
         except TelegramError as e:
             log.warning("%s", e)
-            return e.status != 400
+            return False
         return True
 
     # ── Commands and buttons ─────────────────────────────────────────────────────────────────────
@@ -146,9 +146,9 @@ class Bot:
         data = cq.get("data", "")
         refresh = data.startswith("r:")
         # Answer right away so the button stops spinning; the edit comes after.
-        in_time = self.answer(cq, t("refreshed") if refresh else None)
-        if data.startswith("ok:") and not in_time:
-            # "Yes, restart" was the answer to a question of hours ago.
+        answered = self.answer(cq, t("refreshed") if refresh else None)
+        if data.startswith("ok:") and not answered:
+            # "Yes, restart" may be the answer to a question of hours ago.
             text, markup = t("stale_button"), self.menu()[1]
         elif data in ("m", "x"):
             text, markup = self.menu()

@@ -73,13 +73,22 @@ class Alerts:
         found = self.state.get(key) or {}
         return found if isinstance(found, dict) else dict.fromkeys(found)
 
-    def report_changes(self, key, watched, bad, recovered_line, titles, command):
+    def remember(self, key, value):
+        """With the disk full it can't be written, but the alert has gone out: that is not a check that failed.
+        The value still counts until a restart."""
+        try:
+            self.state.set(key, value)
+        except OSError as e:
+            log.error("Could not save the state of the alerts: %s", e)
+
+    def report_changes(self, key, watched, bad, recovered_line, titles, command, unseen=()):
         """bad: {id: line} of what is failing, out of the ids that were looked at (watched). Sends what
-        started failing or recovered since the last alert. recovered_line(id, since) writes the second kind."""
+        started failing or recovered since the last alert. recovered_line(id, since) writes the second kind.
+        unseen: the ids that could not be looked at this time. They stay as they were."""
         before = self.known(key)
         new = [k for k in bad if k not in before]
         # What is no longer in the settings is not back, it is just not watched any more.
-        back = [k for k in before if k not in bad and k in watched]
+        back = [k for k in before if k not in bad and k in watched and k not in unseen]
         if new or back:
             server = esc(self.context().server)
             lines = []
@@ -89,9 +98,10 @@ class Alerts:
                 lines += ([""] if lines else []) + [t(titles[1], server=server)]
                 lines += [f"• {recovered_line(k, before[k])}" for k in back]
             self.send(lines, command)
-        if set(bad) != set(before):
-            now = int(time.time())
-            self.state.set(key, {k: before[k] if k in before else now for k in bad})
+        now = int(time.time())
+        after = {k: before[k] if k in before else now for k in [*bad, *(k for k in before if k in unseen)]}
+        if set(after) != set(before):
+            self.remember(key, after)
 
     def services(self):
         checks = self.read("services")["checks"]
@@ -107,7 +117,8 @@ class Alerts:
                 return t("alert_item_up", name=esc(panels.label(name)))
             return t("alert_item_up_after", name=esc(panels.label(name)), d=fmt.duration(time.time() - since))
 
-        self.report_changes("services_down", checks, down, recovered, ("alert_down_title", "alert_up_title"), "services")
+        titles = ("alert_down_title", "alert_up_title")
+        self.report_changes("services_down", checks, down, recovered, titles, "services")
 
     def resources(self):
         system, limit = self.read("system"), self.context().resource_pct
@@ -123,17 +134,20 @@ class Alerts:
             label, pct = values[k]
             return t("alert_res_ok_item", label=esc(label), pct=round(pct))
 
+        # A disk that is full and is not mounted now (the one for the backups, say) will be back, just as full.
         self.report_changes("resources_high", values, high, recovered, ("alert_res_title", "alert_res_ok_title"),
-                            "resources")
+                            "resources", unseen=[k for k in before if k not in values])
 
     def ssl(self):
-        certs, ctx = {c["name"]: c for c in self.read("ssl")["certs"]}, self.context()
+        data, ctx = self.read("ssl"), self.context()
+        certs = {c["name"]: c for c in data["certs"]}
         bad = {n: panels.ssl_issue(c, "alert_ssl_item") for n, c in certs.items() if panels.ssl_state(c, ctx) == "bad"}
         # More than a reminder: it does not work, or it has been renewed and nobody is using the new one.
         broken = any(certs[n]["days"] < 0 or certs[n].get("not_reloaded") for n in bad)
         self.report_changes("ssl_expiring", certs, bad,
                             lambda n, since: t("alert_ssl_item", name=esc(n), days=certs[n]["days"]),
-                            ("alert_ssl_bad_title" if broken else "alert_ssl_title", "alert_ssl_ok_title"), "ssl")
+                            ("alert_ssl_bad_title" if broken else "alert_ssl_title", "alert_ssl_ok_title"), "ssl",
+                            unseen=data.get("unanswered") or [])
 
     def backups(self):
         b = self.read("backups")
@@ -142,6 +156,8 @@ class Alerts:
         ctx = self.context()
         summary = panels.backups_summary(b, ctx)
         trouble = summary["trouble"]
+        if trouble == "missing" and ctx.now.hour < ctx.backup_hour:
+            return  # a late try, after midnight: it is not yet time for the one of the new day
         # backup_missing (yes or no) is what 1.0.0 saved.
         if trouble == self.state.get("backup_trouble", "missing" if self.state.get("backup_missing") else None):
             return
@@ -157,7 +173,7 @@ class Alerts:
             when, newest = summary["newest"]
             lines = [title, t("alert_bk_ok", time=fmt.clock(when), size=fmt.size(newest["Size"]))]
         self.send(lines, "backups")
-        self.state.set("backup_trouble", trouble)
+        self.remember("backup_trouble", trouble)
 
     def boot(self):
         """Tells that the server has restarted: a crash, an update or the provider can do it, and it goes unnoticed."""
@@ -176,7 +192,7 @@ class Alerts:
                     lines.append(t("alert_boot_off", d=fmt.duration(max(off, 60))))
             self.send(lines, "report")
         if before != boot_id:
-            self.state.set("boot_id", boot_id)
+            self.remember("boot_id", boot_id)
         if self.alive:
             with suppress(OSError):
                 pathlib.Path(self.alive).touch()
@@ -193,8 +209,8 @@ class Alerts:
             e.close()
         except OSError as e:
             log.warning("HEARTBEAT_URL does not answer: %s", getattr(e, "reason", e))
-        except http.client.HTTPException as e:
-            log.warning("HEARTBEAT_URL does not answer: %s", type(e).__name__)
+        except (http.client.HTTPException, ValueError) as e:  # ValueError: a name or a character that can't be sent
+            log.warning("HEARTBEAT_URL can't be requested: %s", type(e).__name__)
 
     def report(self):
         text = panels.full(self.snapshot.read(), self.context())

@@ -183,16 +183,18 @@ class OutboxTest(unittest.TestCase):
         def send(text):
             tries.append(text)
             if text == "bad":
-                raise TelegramError("HTTP 400")
+                raise TelegramError("timed out")
+            if text == "refused":
+                raise TelegramError("HTTP 400", status=400)
             sent.append(text)
 
         with mock.patch("time.sleep"), self.assertLogs("uptimerobot", level="ERROR") as logs:
             outbox = uptimerobot.Outbox(send, waits=(1, 1))
-            outbox.add("bad")
-            outbox.add("good")
+            for text in ("bad", "refused", "good"):
+                outbox.add(text)
             outbox.waiting.join()
-        self.assertEqual((tries, sent), (["bad"] * 3 + ["good"], ["good"]))
-        self.assertIn("after 3 tries: HTTP 400", logs.output[0])
+        self.assertEqual((tries, sent), (["bad"] * 3 + ["refused", "good"], ["good"]))
+        self.assertEqual([line.rsplit(": ", 1)[1] for line in logs.output], ["timed out", "HTTP 400"])
 
 
 class FloodTest(unittest.TestCase):

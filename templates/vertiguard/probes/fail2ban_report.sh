@@ -23,16 +23,18 @@ number() {  # number <text>: the one after it in the status of the jail
 log=$(fail2ban-client get logtarget 2>/dev/null | grep -oE '/[^[:space:]]+' | head -1)
 cutoff=$(date -d '24 hours ago' '+%F %T')
 if [ -n "$log" ]; then
-  bans=$(cat "$log" "$log.1" 2>/dev/null | awk -v c="$cutoff" '($1 " " substr($2, 1, 8)) >= c')
+  # And the one it has just been rotated to: fail2ban.log.1, or fail2ban.log-20261030 in the RHEL family.
+  bans=$(find "${log%/*}" -maxdepth 1 -name "${log##*/}*" ! -name '*.gz' -mmin -1441 -exec cat {} + 2>/dev/null \
+    | awk -v c="$cutoff" '/\] Ban / && ($1 " " substr($2, 1, 8)) >= c')
 else
-  bans=$(journalctl -u fail2ban --since "24 hours ago" --no-pager -o cat 2>/dev/null)
+  bans=$(journalctl -u fail2ban --since "24 hours ago" --no-pager -o cat 2>/dev/null | grep -F '] Ban ')
 fi
 
 cur_failed=0 tot_failed=0 cur_banned=0 tot_banned=0 bans_24h=0 ips="" each_jail="" names=""
 for jail in "${jails[@]}"; do
   status=$(fail2ban-client status "$jail" 2>/dev/null) || fail "fail2ban has no jail called $jail"
   banned=$(number 'Currently banned') total=$(number 'Total banned')
-  day=$(grep -cF "[$jail] Ban " <<<"$bans")
+  day=$(printf '%s' "$bans" | grep -cF "[$jail] Ban ")
   cur_failed=$((cur_failed + $(number 'Currently failed')))
   tot_failed=$((tot_failed + $(number 'Total failed')))
   cur_banned=$((cur_banned + banned))

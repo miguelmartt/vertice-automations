@@ -83,6 +83,24 @@ class ServicesTest(unittest.TestCase):
         self.assertEqual(tg.sent, [])
         self.assertEqual(state.get("services_down"), {})
 
+    def test_a_full_disk_does_not_turn_an_alert_into_a_failed_check(self):
+        class Full(MemoryState):
+            def set(self, key, value):
+                super().set(key, value)  # as State does: it counts until a restart
+                raise OSError(28, "No space left on device")
+
+        checks = {"nginx": "FAIL"}
+        alerts, tg, _ = make(**{"check_services.sh": lambda: {"ts": "t", "checks": dict(checks)}})
+        alerts.state = Full()
+        with self.assertLogs("alerts", level="ERROR"):
+            alerts.services()
+            alerts.services()
+            checks["nginx"] = "OK"
+            alerts.services()
+        alerts.services()
+        self.assertEqual([text.split("\n")[0] for text in tg.texts],
+                         ["🔴 <b>vps1: something is down</b>", "🟢 <b>vps1: working again</b>"])
+
     def test_a_failing_probe_raises_for_the_scheduler(self):
         alerts, _, _ = make(**{"check_services.sh": ProbeError("sudo: a password is required")})
         with self.assertRaises(ProbeError):
@@ -116,6 +134,41 @@ class ResourcesAndSslTest(unittest.TestCase):
         disk["pct"] = 76
         alerts.resources()
         self.assertIn("🟢 <b>vps1: resources back to normal</b>\n• Disk /: 76%", tg.texts[2])
+
+    def test_a_disk_that_is_only_mounted_at_times(self):
+        messages.set_language("en")
+        root = {"mount": "/", "size": 1, "used": 1, "pct": 5}
+        disks = [root, {"mount": "/mnt/backup", "size": 1, "used": 1, "pct": 91}]
+        alerts, tg, _ = make(**{"system.sh": lambda: dict(sample()["system.sh"], disks=list(disks))})
+        for _ in range(3):  # every night it is mounted for a while, just as full
+            alerts.resources()
+            backup = disks.pop()
+            alerts.resources()
+            disks.append(backup)
+        self.assertEqual(len(tg.sent), 1)
+        disks[1] = dict(disks[1], pct=40)
+        alerts.resources()
+        self.assertIn("🟢 <b>vps1: resources back to normal</b>\n• Disk /mnt/backup: 40%", tg.texts[1])
+
+    def test_a_website_that_does_not_answer_still_has_its_certificate(self):
+        # Two certificates of a website: one that only the website serves, and one that is not the one on the disk.
+        only = {"name": "a.example.com", "days": 9}
+        served = {"name": "b.example.com", "days": 12, "not_reloaded": True}
+        found = {"certs": [only, served]}
+        alerts, tg, state = make(**{"ssl_check.sh": lambda: {"ts": "t", **found}})
+        alerts.ssl()
+        self.assertEqual(len(tg.sent), 1)
+        seen = dict(found)
+        found.update(certs=[{"name": "b.example.com", "days": 89}], unanswered=["a.example.com", "b.example.com"])
+        alerts.ssl()  # nobody has renewed the first, and the second is not in use
+        self.assertEqual(set(state.get("ssl_expiring")), {"a.example.com", "b.example.com"})
+        found.update(seen, unanswered=[])
+        alerts.ssl()
+        self.assertEqual(len(tg.sent), 1)
+        found.update(certs=[dict(only, days=89), {"name": "b.example.com", "days": 89}])
+        alerts.ssl()
+        self.assertIn("🟢 <b>vps1: certificate renewed</b>", tg.texts[1])
+        self.assertEqual(state.get("ssl_expiring"), {})
 
     def test_certificate_about_to_expire(self):
         alerts, tg, _ = make(**{"ssl_check.sh": {"ts": "t", "certs": [{"name": "example.com", "days": 10}]}})
@@ -180,6 +233,19 @@ class BackupsTest(unittest.TestCase):
             alerts, tg, _ = make(**self.backups(*sizes))
             alerts.backups()
             self.assertEqual(tg.sent, [], sizes)
+
+    def test_a_late_try_after_midnight_says_nothing_about_the_new_day(self):
+        alerts, tg, state = make(**self.backups(16000, 17000, 0))
+        alerts.backups()
+        self.assertEqual(len(tg.sent), 1)
+        listing = dict(sample()["backup_watchdog.sh"], today="2026-10-31")
+        alerts.snapshot = Snapshot(FakeProbes({"backup_watchdog.sh": listing}))
+        alerts.context = lambda: context(NOW.replace(day=31, hour=0, minute=20), backup_hour=22)
+        alerts.backups()
+        self.assertEqual((len(tg.sent), state.get("backup_trouble")), (1, "empty"))
+        alerts.context = lambda: context(NOW.replace(day=31, hour=22), backup_hour=22)
+        alerts.backups()
+        self.assertIn("no backup from today", tg.texts[1])
 
     def test_what_1_0_0_had_saved(self):
         alerts, tg, state = make(**self.backups(16000))
@@ -271,9 +337,10 @@ class HeartbeatTest(unittest.TestCase):
             server.shutdown()
             server.server_close()
             alerts.beat()
-            alerts.heartbeat = "http://127.0.0.1/ SECRET\n"
-            alerts.beat()
-        self.assertEqual(len(logs.output), 3)
+            for address in ("http://127.0.0.1/ SECRET\n", "http://127.0.0.1:1/SECRETñ", "http://a..example/SECRET"):
+                alerts.heartbeat = address
+                alerts.beat()
+        self.assertEqual(len(logs.output), 5)
         self.assertIn("HTTP 500", logs.output[0])
         self.assertNotIn("SECRET", "".join(logs.output))
         self.assertEqual(tg.sent, [])
@@ -298,8 +365,9 @@ class ReportTest(unittest.TestCase):
 
     def test_jobs_have_message_names(self):
         alerts, _, _ = make()
+        alerts.heartbeat = "https://example.com/ping"
         names = [name for name, _, _ in alerts.jobs(report_hour=9)]
-        self.assertEqual(names, ["boot", "services", "resources", "backups", "ssl", "report"])
+        self.assertEqual(names, ["boot", "services", "resources", "backups", "ssl", "report", "heartbeat"])
         self.assertNotIn("report", [name for name, _, _ in alerts.jobs(report_hour=None)])
         for language in messages.TEXTS:
             for name in names:
