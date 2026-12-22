@@ -7,6 +7,7 @@ import json
 import os
 import string
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
@@ -398,6 +399,60 @@ class TelegramTest(unittest.TestCase):
             self.assertEqual(telegram.Telegram("123:SECRET").updates(0), [])
         self.assertEqual(calls, ["getUpdates", "deleteWebhook"])
 
+    def listen(self, answers, handle=None, state=None):
+        """Runs listen() with these answers to getUpdates. Returns the offsets asked for and the waits."""
+        offsets, waits, stop = [], [], threading.Event()
+
+        def updates(tg, offset, timeout=50, allowed=()):
+            offsets.append(offset)
+            answer = answers.pop(0)
+            if not answers:
+                stop.set()
+            if isinstance(answer, Exception):
+                raise answer
+            return [{"update_id": n} for n in answer]
+
+        with mock.patch("telegram.Telegram.updates", updates), mock.patch.object(stop, "wait", waits.append):
+            telegram.Telegram("123:SECRET").listen(handle or (lambda update: None), stop, state)
+        return offsets, waits
+
+    def test_listening_keeps_its_place(self):
+        class Store(dict):
+            def set(self, key, value):
+                self[key] = value
+
+        store, seen = Store(telegram_offset=7), []
+
+        def handle(update):
+            seen.append((update["update_id"], store["telegram_offset"]))
+            if update["update_id"] == 8:
+                raise RuntimeError("boom")
+
+        with self.assertLogs("telegram", level="ERROR"):
+            offsets, _ = self.listen([[7, 8], [9], [], [3], []], handle, store)
+        # Written down before handling each one; after an empty answer, any number will do.
+        self.assertEqual(seen, [(7, 8), (8, 9), (9, 10), (3, 4)])
+        self.assertEqual(offsets, [7, 9, 10, 0, 4])
+
+    def test_listening_waits_longer_each_time_telegram_fails(self):
+        def error(wait=None):
+            return telegram.TelegramError("getUpdates: down", retry_after=wait)
+
+        with self.assertLogs("telegram", level="WARNING"):
+            offsets, waits = self.listen([error() for _ in range(6)] + [[], error(), error(30), error(9999), []])
+        self.assertEqual(waits, [5, 10, 20, 40, 60, 60, 5, 30, 60])
+        self.assertEqual(set(offsets), {0})
+
+    def test_listening_with_a_full_disk(self):
+        class Full(dict):
+            def set(self, key, value):
+                raise OSError(28, "No space left on device")
+
+        seen = []
+        with self.assertLogs("telegram", level="ERROR"):
+            offsets, _ = self.listen([[1], []], seen.append, Full())
+        self.assertEqual((offsets, len(seen)), ([0, 2], 1))
+
     def test_md_escapes(self):
         self.assertEqual(telegram.md("a_b*c`d[e"), "a\\_b\\*c\\`d\\[e")
 
@@ -598,6 +653,15 @@ class CheckTest(unittest.TestCase):
                 report.run(name, test)
             code = report.finish()
         return out.getvalue(), code
+
+    def test_command_line(self):
+        self.assertEqual(check.arguments("x.py", "/etc/x.env", []), ("/etc/x.env", False))
+        self.assertEqual(check.arguments("x.py", "/etc/x.env", ["my.env", "--check"]), ("my.env", True))
+        self.assertEqual(check.arguments("x.py", "/etc/x.env", ["--check"]), ("/etc/x.env", True))
+        for wrong in (["a", "b"], ["--chekc"]):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+                check.arguments("x.py", "/etc/x.env", wrong)
+            self.assertEqual(ctx.exception.code, 2)
 
     def test_what_is_off_is_not_a_failure(self):
         def off():

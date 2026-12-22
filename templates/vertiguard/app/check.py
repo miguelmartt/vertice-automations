@@ -5,6 +5,7 @@ Shared module: every template ships an identical copy, so each one stays self-co
 It sends no message and changes nothing, so it is safe before the first start and while the service runs.
 """
 
+import argparse
 import os
 import tempfile
 
@@ -52,6 +53,17 @@ class Check:
             return 1
         print("\nEverything that is set up works. Nothing was sent.")
         return 0
+
+
+def arguments(program, default, argv=None):
+    """The command line of every service: [--check] [settings file]. Returns (the file, whether to check)."""
+    parser = argparse.ArgumentParser(prog=program)
+    parser.add_argument("config", nargs="?", default=default, help=f"the settings file (default: {default})")
+    parser.add_argument("--check", action="store_true",
+                        help="try the settings and every connection, without sending anything, and exit")
+    parser.add_argument("--version", action="version", version=VERSION)
+    args = parser.parse_args(argv)
+    return args.config, args.check
 
 
 def settings(check, cfg, example, also=()):
