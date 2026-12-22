@@ -17,6 +17,7 @@ log = logging.getLogger("telegram")
 MAX_TEXT = 4096
 MAX_WAIT = 60  # longest "retry after" (HTTP 429) that is waited out; a longer one is an error
 RETRY_WAIT = 3  # seconds before the second try when Telegram can't be reached or fails on its side
+POLL_WAIT = 5  # the same for long polling, which never gives up: twice as long after each failure, up to MAX_WAIT
 TOKEN = re.compile(r"[0-9]+:[A-Za-z0-9_-]+")  # what @BotFather hands out: 123456789:AAE…
 RETRY_AFTER = re.compile(r'"retry_after"\s*:\s*([0-9]{1,6})')
 
@@ -119,6 +120,38 @@ class Telegram:
             log.info("The bot had a webhook set; removing it to use long polling")
             self.call("deleteWebhook")
             return []
+
+    def listen(self, handle, stop, state=None, allowed=("message", "callback_query")):
+        """Calls handle(update) for each update, until stop (a threading.Event) is set.
+
+        With a State, its place is written down before handling an update, not after. If the update is what
+        stops the service (restarting it from the chat, say), it must not do it again on every start.
+        """
+        offset, wait = (state.get("telegram_offset", 0) if state is not None else 0), POLL_WAIT
+        while not stop.is_set():
+            try:
+                updates = self.updates(offset, allowed=allowed)
+            except TelegramError as e:
+                log.warning("%s", e)
+                stop.wait(max(wait, min(e.retry_after or 0, MAX_WAIT)))
+                wait = min(wait * 2, MAX_WAIT)
+                continue
+            wait = POLL_WAIT
+            if not updates:
+                # Nothing is pending, so there is no place to keep. After a week without updates Telegram
+                # starts at a random number, and one below the old place would never be seen.
+                offset = 0
+            for update in updates:
+                offset = update["update_id"] + 1
+                if state is not None:
+                    try:
+                        state.set("telegram_offset", offset)
+                    except OSError as e:
+                        log.error("Could not save the place in the updates: %s", e)  # a full disk: go on
+                try:
+                    handle(update)
+                except Exception:
+                    log.exception("Could not handle an update")
 
 
 def read_error(e):
