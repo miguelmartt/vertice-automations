@@ -80,15 +80,16 @@ and run its `install.sh` again. In a clone from before 1.0.0 `git pull` stops be
 - **Changed**: the emails that are not from the form are left exactly as they were.
 - **Changed**: with the mailbox failing it tries every 5 minutes instead of every minute, because many
   mail servers block whoever keeps trying a wrong password.
-- **Security**: a DKIM signature of another domain, written with odd characters, could pass for one of yours.
-  And as some mail servers say nothing about an email without a signature, the new setting `DKIM_CHECKED_BY`
-  has the name of the one whose word counts.
+- **Security**: a DKIM signature of another domain, written with odd characters or naming yours as well, could
+  pass for one of yours. And as some mail servers say nothing about an email without a signature, the new
+  setting `DKIM_CHECKED_BY` has the name of the one whose word counts.
 
 ### `telegram-personal-assistant`
 - **New**: `/undo` deletes the last expense or link it saved, and `/month` takes any month (`/month 11`,
   `/month november`, `/month 2025-11`, `/month last`).
-- **Fixed**: `1.200` was saved as 1.2, `1.234,56` as 1.234 and `1'50` as 1, and in `2 coffees 3€` the amount
-  was 2. With an amount that can be read in two ways, like `1 200 €`, it asks you to write it again.
+- **Fixed**: `1.200` was saved as 1.2, `1.234,56` as 1.234, `1'50` as 1 and `3 euros and 20 cents` as 3, and in
+  `2 coffees 3€` the amount was 2. With an amount that can be read in two ways, like `1 200 €`, it asks you to
+  write it again.
 - **Fixed**: `/month` added euros and dollars together. Now each currency has its own total, and rows
   typed by hand in the sheet count too.
 - **Fixed**: a feed with many news left the others out of the digest, and one in an unusual encoding left you
