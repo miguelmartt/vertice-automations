@@ -401,9 +401,9 @@ This replaces the three n8n workflows (A12, A13, A14), which are kept in the git
 
 ## Status
 
-Ported from the n8n version on 2026-10-30. Covered by unit tests, and installed and used on AlmaLinux 9
-and Debian 12 with stand-ins for Telegram, the sites, Plausible, Gotenberg and the mail server; not yet
-run against real Plausible, Umami, Gotenberg or SMTP accounts.
+Ported from the n8n version on 2026-10-30. Covered by unit tests, and installed and used on AlmaLinux 9,
+Debian 12 and Ubuntu 26.04 with stand-ins for Telegram, the sites, Plausible, Gotenberg and the mail
+server; not yet run against real Plausible, Umami, Gotenberg or SMTP accounts.
 
 ## Security
 
