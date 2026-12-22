@@ -239,6 +239,15 @@ class ProbesTest(unittest.TestCase):
             self.assertEqual(data["bans_24h"], 2, name)
             os.remove(rotated)
 
+    def test_fail2ban_with_its_log_behind_links(self):
+        """/var/log on another disk, and the log too."""
+        os.mkdir(self.path("disk"))
+        line = datetime.now().strftime("%Y-%m-%d %H:%M:%S,123 fail2ban.actions [9]: NOTICE  [sshd] Ban 192.0.2.1\n")
+        os.symlink(self.fixture("real.log", line), self.path("disk/fail2ban.log"))
+        os.symlink(self.path("disk"), self.path("log"))
+        fakes = {"fail2ban-client": self.fail2ban(self.path("log/fail2ban.log"))}
+        self.assertEqual(self.run_probe("fail2ban_report.sh", fakes=fakes, JAIL="sshd")["bans_24h"], 1)
+
     def test_fail2ban_that_is_stopped_is_an_error(self):
         data = self.run_probe("fail2ban_report.sh", fakes={"fail2ban-client": "return 255"}, code=1)
         self.assertEqual(data, {"error": "fail2ban is not running"})
