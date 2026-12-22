@@ -123,7 +123,18 @@ class ParseTest(unittest.TestCase):
     def test_dates(self):
         self.assertIsNone(rss.parse_date("yesterday"))
         self.assertIsNone(rss.parse_date(""))
+        self.assertIsNone(rss.parse_date("Fri, 30 Oct 2026 06:00:00 +99999999999999"))
         self.assertEqual(rss.parse_date("2026-10-30"), datetime(2026, 10, 30, tzinfo=timezone.utc))
+
+    def test_encodings(self):
+        """The XML parser knows a few, and it does not call them by every name that people do."""
+        feed = "<?xml version='1.0' encoding=\"{}\"?><rss><item><title>{}</title></item></rss>"
+        for name, codec, title in (("utf-8", "utf-8", "Año"), ("utf8", "utf-8", "Año"), ("UTF_8", "utf-8", "Año"),
+                                   ("iso-8859-15", "iso-8859-15", "5 €"), ("gb2312", "gb2312", "新闻"),
+                                   ("Shift_JIS", "shift_jis", "ニュース"), ("no-such-one", "utf-8", "Año")):
+            self.assertEqual(rss.parse(feed.format(name, title).encode(codec))[0].title, title, name)
+        with self.assertRaises(rss.FeedError):
+            rss.parse(feed.format("utf8", "<b>").encode())
 
 
 class CompileTest(unittest.TestCase):
@@ -181,6 +192,13 @@ class NewsDigestTest(unittest.TestCase):
         self.assertEqual(text, "📰 News digest\n\nthe digest\n\n"
                                "⚠️ Could not be read: example.org/down, example.net/html")
         self.assertEqual(len(logs.records), 2)
+        self.assertNotIn("SECRET", str(logs.output))
+
+    def test_whatever_is_wrong_with_a_feed_the_others_go_out(self):
+        feeds = {"https://example.com/feed": RSS2, "https://example.org/odd": OverflowError("too large")}
+        with self.assertLogs("digests", "WARNING"):
+            text = digests.news_digest(list(feeds), FakeAI(), Messages(), NOW, self.fetch(feeds))
+        self.assertTrue(text.endswith("the digest\n\n⚠️ Could not be read: example.org/odd"), text)
 
     def test_fails_when_no_feed_can_be_read(self):
         feeds = {"https://example.org/down": web.FetchError("HTTP 503")}

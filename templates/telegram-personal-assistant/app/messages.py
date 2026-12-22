@@ -64,6 +64,8 @@ TEXTS = {
 
         "undo_done": "🗑️ Deleted: {name}",
         "undo_nothing": "There is nothing to undo.",
+        "undo_unknown": "Google did not say whether it saved the last one, so I don't know where it is: {name}\n"
+                        "If it is in the spreadsheet, delete it there. The next /undo is for the one before.",
         "undo_changed": "I haven't deleted it, because its row has changed since: {name}\nDo it in the "
                         "spreadsheet if you still want to.",
 
@@ -136,6 +138,8 @@ TEXTS = {
 
         "undo_done": "🗑️ Borrado: {name}",
         "undo_nothing": "No hay nada que deshacer.",
+        "undo_unknown": "Google no dijo si había guardado lo último, así que no sé dónde está: {name}\n"
+                        "Si está en la hoja de cálculo, bórralo allí. El siguiente /deshacer es para lo anterior.",
         "undo_changed": "No lo he borrado, porque su fila ha cambiado desde entonces: {name}\nHazlo en la hoja de "
                         "cálculo si aún quieres.",
 

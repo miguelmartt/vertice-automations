@@ -15,11 +15,13 @@ CHAT = "YOUR_CHAT_ID"
 class FakeTelegram:
     def __init__(self, updates=()):
         self.sent = []
+        self.extra = []
         self.calls = []
         self.pending = updates
 
-    def send_long(self, chat_id, text):
+    def send_long(self, chat_id, text, **extra):
         self.sent.append((chat_id, text))
+        self.extra.append(extra)
 
     def call(self, method, params=None):
         self.calls.append((method, params))
@@ -203,6 +205,12 @@ class BotTest(unittest.TestCase):
         with self.assertLogs("bot", "ERROR"):
             bot.handle(message("12 lunch"))
         self.assertEqual(self.replies(), ["Something went wrong: Sheets is down"])
+
+    def test_no_link_previews(self):
+        """Telegram would open a link that a page has managed to put in its summary."""
+        bot = self.make()
+        bot.handle(message("https://example.com/a"))
+        self.assertEqual(bot.telegram.extra, [{"link_preview_options": {"is_disabled": True}}])
 
     def test_an_expense_that_may_have_been_saved(self):
         bot = self.make()

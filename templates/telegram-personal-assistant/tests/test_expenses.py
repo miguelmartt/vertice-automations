@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "app"))
 
 from expenses import Expenses, month_summary, number, parse, show, which_month  # noqa: E402
+from google import GoogleError  # noqa: E402
 from messages import Messages  # noqa: E402
 from undo import KEEP, Undo  # noqa: E402
 
@@ -24,7 +25,7 @@ class FakeSheets:
         self._rows = list(rows)
 
     def append(self, sheet, row):
-        self.appended.append((sheet, row))
+        self.appended.append((sheet, list(row)))
         return f"{sheet}!A{len(self.appended)}:E{len(self.appended)}"
 
     def rows(self, sheet):
@@ -56,6 +57,8 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(amount("15 usd taxi"), (15.0, "$", "taxi", "taxi"))
         self.assertEqual(amount("taxi 15$"), (15.0, "$", "taxi", "taxi"))
         self.assertEqual(amount("$12.5 taxi"), (12.5, "$", "taxi", "taxi"))
+        self.assertEqual(amount("12$taxi"), (12.0, "$", "taxi", "taxi"))
+        self.assertEqual(amount("3€2 cafés"), (3.0, "€", "cafés", "2 cafés"))
 
     def test_a_word_that_starts_like_a_currency_is_not_one(self):
         self.assertEqual(amount("12 eurovision tickets"), (12.0, "€", "eurovision", "eurovision tickets"))
@@ -63,6 +66,9 @@ class ParseTest(unittest.TestCase):
     def test_default_currency(self):
         self.assertEqual(amount("12 lunch", currency="$"), (12.0, "$", "lunch", "lunch"))
         self.assertEqual(amount("12 kr lunch", currency="kr"), (12.0, "kr", "lunch", "lunch"))
+        for text in ("12 lunch", "12€ lunch", "12 eur lunch", "12 euros lunch"):
+            self.assertEqual(amount(text, currency="EUR"), (12.0, "EUR", "lunch", "lunch"))
+        self.assertEqual(amount("$12 lunch", currency="EUR")[1], "$")
         self.assertEqual(amount("£12 lunch"), (12.0, "£", "lunch", "lunch"))
 
     def test_thousands_and_decimals(self):
@@ -73,6 +79,12 @@ class ParseTest(unittest.TestCase):
                                ("12.34,5", None)):
             self.assertEqual(number(text), expected, text)
         self.assertEqual(amount("alquiler 1.200 €"), (1200.0, "€", "alquiler", "alquiler"))
+
+    def test_other_ways_to_write_the_cents(self):
+        for text in ("1'50 café", "1’50€ café", "café 1´50 €", "1`50 café", "1€50 café", "café €1'50", "1,50€café"):
+            self.assertEqual(amount(text), (1.5, "€", "café", "café"), text)
+        self.assertEqual(amount("alquiler 1'200,50 €"), (1200.5, "€", "alquiler", "alquiler"))
+        self.assertEqual(amount("5 o'clock tea 4€"), (4.0, "€", "o'clock", "5 o'clock tea"))
 
     def test_the_number_with_a_currency_is_the_amount(self):
         self.assertEqual(amount("2 cafés 3,50€"), (3.5, "€", "cafés", "2 cafés"))
@@ -133,19 +145,28 @@ class MonthSummaryTest(unittest.TestCase):
                          "• lunch: 32.50€\n• taxi: 7.50€\n• (other): 3.00€\n\n"
                          "Total: 15.00$ in 1 entries\n\n• taxi: 15.00$")
 
+    def test_a_currency_with_several_names_is_one(self):
+        rows = [["2026-10-01", 1, "€", "x"], ["2026-10-01", 2, "EUR", "x"], ["2026-10-01", "4 euros", "", "x"],
+                ["2026-10-01", 8, "", "x"], ["2026-10-01", 16, "usd", "x"], ["2026-10-01", 32, "$", "x"]]
+        for own in ("€", "EUR"):
+            text = month_summary(rows, "2026-10", Messages("en"), own)
+            self.assertIn(f"Total: 15.00{own} in 4 entries", text)
+            self.assertIn("Total: 48.00$ in 2 entries", text)
+
     def test_rows_typed_by_hand(self):
         rows = [
             [46325, "1.200,50 €", "", "rent"],  # a real date of the spreadsheet (2026-10-30), and text as amount
             [46325.75, "$5", "", "taxi"],
             ["2026-10-30", "-20", "€", "rent"],  # a refund
             ["2026-10-30", "about ten", "€", "rent"],
+            ["2026-10-30", "1 200,00 €", "", "rent"],  # neither 1 nor 200
             ["2026-10-30"],
             [46327, 7, "€", "rent"],  # 2026-11-01
         ]
         self.assertEqual(month_summary(rows, "2026-10", Messages("en"), "€"),
                          "📊 Expenses for 2026-10\nTotal: 1180.50€ in 2 entries\n\n• rent: 1180.50€\n\n"
                          "Total: 5.00$ in 1 entries\n\n• taxi: 5.00$\n\n"
-                         "⚠️ 2 more with an amount I can't read, not added.")
+                         "⚠️ 3 more with an amount I can't read, not added.")
 
     def test_which_month(self):
         for text, expected in (("", "2026-10"), ("10", "2026-10"), ("3", "2026-03"), ("11", "2025-11"),
@@ -207,6 +228,32 @@ class UndoTest(unittest.TestCase):
         self.assertIn("its row has changed since: 12€ · lunch", undo.undo())
         self.assertEqual(self.sheets.appended[0][1][1], 13)
         self.assertEqual(undo.undo(), "There is nothing to undo.")
+
+    def test_one_that_google_did_not_confirm(self):
+        """/undo must not delete the one before, as if it were the last."""
+        undo, expenses = self.make()
+        expenses.log("30 fuel")
+        append = self.sheets.append
+
+        def lost(sheet, row):
+            append(sheet, row)
+            raise GoogleError("sheets.googleapis.com: timed out", temporary=True, maybe=True)
+
+        def refused(sheet, row):
+            raise GoogleError("sheets.googleapis.com: HTTP 403 no", 403)
+
+        self.sheets.append = lost
+        with self.assertRaises(GoogleError):
+            expenses.log("12 lunch")
+        self.sheets.append = refused
+        with self.assertRaises(GoogleError):
+            expenses.log("5 coffee")
+        self.assertIn("so I don't know where it is: 12€ · lunch", undo.undo())
+        self.assertEqual([row[1:2] for _, row in self.sheets.appended], [[30.0], [12.0]])
+        self.assertEqual(undo.undo(), "🗑️ Deleted: 30€ · fuel")
+        self.sheets.append = lambda sheet, row: None  # Google answers, but without the place
+        expenses.log("1 bread")
+        self.assertIn("so I don't know where it is: 1€ · bread", undo.undo())
 
     def test_only_a_few_are_kept(self):
         undo, expenses = self.make()

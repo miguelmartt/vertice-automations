@@ -33,7 +33,8 @@ class GoogleError(Exception):
         super().__init__(message)
         self.status = status
         self.temporary = temporary
-        self.maybe = maybe  # the answer was lost, or Google failed halfway: it may have done it all the same
+        # The answer was lost, or Google failed halfway: it may have done it all the same, and to repeat it is not safe.
+        self.maybe = maybe
 
 
 def request_json(req, timeout=30):
@@ -128,15 +129,15 @@ class Google:
         A temporary problem is tried again twice. again says whether that is safe when Google may have done
         it already (it is for reading; adding a row could add it twice).
         """
-        for wait in WAITS:
+        for wait in (*WAITS, None):
             try:
                 return self._request(method, url, params, body)
             except GoogleError as e:
-                if not e.temporary or (e.maybe and not again):
+                e.maybe = e.maybe and not again
+                if wait is None or e.maybe or not e.temporary:
                     raise
                 log.warning("%s; trying again in %d s", e, wait)
             time.sleep(wait)
-        return self._request(method, url, params, body)
 
     def _request(self, method, url, params, body):
         if params:

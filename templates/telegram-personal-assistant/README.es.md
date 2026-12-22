@@ -57,15 +57,16 @@ hilo del programador                      hilo del bot: long polling de Telegram
 - **Gastos.** `12 comida`, `12€ comida`, `comida 12,50`, `$12 taxi`, `15 usd taxi`. El importe es el
   número que lleva la moneda al lado (`€`, `eur`, `euros`, `$`, `usd`, `£`, `gbp` o tu
   `EXPENSE_CURRENCY`), así que `2 cafés 3€` son 3 €; si ninguno la lleva, es el primer número, en
-  `EXPENSE_CURRENCY`. `1.200` y `1,200` son mil doscientos, y `1.234,56` y `1,234.56` son el mismo
-  importe. El resto del texto es la nota y su primera palabra, en minúsculas, la categoría. La fecha es
-  la de hoy en tu zona horaria.
+  `EXPENSE_CURRENCY`. `1.200` y `1,200` son mil doscientos, `1.234,56` y `1,234.56` son el mismo importe, y
+  `1'50` y `1€50` son uno con cincuenta. El resto del texto es la nota y su primera palabra, en minúsculas,
+  la categoría. La fecha es la de hoy en tu zona horaria.
 - **`/mes`** suma un mes por categoría, cada moneda por su lado: este mes, `/mes 11`, `/mes noviembre`,
   `/mes 2025-11` o `/mes anterior`. También cuentan las filas que escribas tú en la hoja, con fechas de
   verdad y con importes como `12,50 €` (uno negativo es una devolución); si hay un importe que no
   entiende, lo dice en vez de dejarlo fuera sin avisar.
 - **`/deshacer`** vacía la fila del último gasto o enlace, y las anteriores si lo repites (hasta 10,
-  también después de un reinicio). Si has cambiado esa fila desde entonces, no la toca y te avisa.
+  también después de un reinicio). Si has cambiado esa fila desde entonces, no la toca y te avisa. Si
+  Google no llegó a confirmar lo último, te lo dice en vez de borrar lo anterior.
 - **Resúmenes.** El correo se lee con la búsqueda de Gmail `EMAIL_QUERY` (por defecto, el último día
   sin promociones ni redes sociales). La agenda deja fuera las invitaciones que has rechazado, y los
   eventos marcados como *disponible* no te quitan huecos libres. De los feeds se descartan las entradas
@@ -82,7 +83,7 @@ hilo del programador                      hilo del bot: long polling de Telegram
 - **Reinicios.** Un reinicio nunca procesa dos veces el mismo mensaje (ni apunta dos veces el mismo
   gasto), y un resumen cuya hora pasó con el servicio parado (hasta 12 horas antes) se manda al volver.
   Eso se guarda en `/var/lib/personal-assistant/state.json`.
-- **Las páginas** se descargan por HTTP normal (hasta 2 MB), se quitan scripts y estilos y los
+- **Las páginas** se descargan por HTTP normal (hasta 2 MB y un minuto), se quitan scripts y estilos y los
   primeros 20.000 caracteres del artículo (o de la página entera, si no marca dónde está el artículo)
   van a Gemini. Las páginas que necesitan JavaScript pueden dar poco texto o ninguno; el enlace se
   guarda igualmente, con el resumen vacío. Lo mismo si falla Gemini.
@@ -299,8 +300,9 @@ el servicio no vuelve a arrancar, te enseña por qué.
 - Gmail y Calendar se usan con permisos de solo lectura; Sheets necesita escritura para añadir filas.
 - Los correos, los titulares y las páginas van a Gemini marcados como datos, con la orden de no seguir
   las instrucciones que lleven dentro. A un modelo se le puede engañar igualmente, así que lee los
-  resúmenes sabiéndolo; lo peor que puede pasar es un resumen equivocado, porque Gemini solo devuelve
-  texto.
+  resúmenes sabiéndolo. Gemini solo devuelve texto y las vistas previas de enlaces van desactivadas, así
+  que nada sale por su cuenta; pero un resumen podría traer un enlace que lleve en la dirección lo que
+  dicen tus otros correos, así que no abras uno que no te esperes.
 - El servicio corre con su propio usuario sin privilegios y una vista de solo lectura del sistema
   (endurecimiento de systemd en `systemd/personal-assistant.service`).
 

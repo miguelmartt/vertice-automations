@@ -7,7 +7,11 @@ import re
 from collections import namedtuple
 from datetime import date, timedelta
 
+from undo import Undo
+
 CURRENCIES = {"€": "€", "eur": "€", "euro": "€", "euros": "€", "$": "$", "usd": "$", "£": "£", "gbp": "£"}
+MARKS = "[.,'’´`]"  # what separates decimals or thousands: 1'50 is as good as 1,50
+CENTS = re.compile(r"(?<=\d)([€$£])(\d\d)(?!\w)")  # 1€50
 MONTHS = {"ene": 1, "jan": 1, "feb": 2, "mar": 3, "abr": 4, "apr": 4, "may": 5, "jun": 6, "jul": 7, "ago": 8,
           "aug": 8, "sep": 9, "set": 9, "oct": 10, "nov": 11, "dic": 12, "dec": 12}
 LAST_MONTH = ("last", "previous", "anterior", "pasado")
@@ -22,8 +26,8 @@ def number(text):
     Three digits after the only kind of separator are thousands: no price has three decimals. None for
     what is not an amount, like a date.
     """
-    *whole, last = re.split("[.,]", text)
-    marks = re.findall("[.,]", text)
+    *whole, last = re.split(MARKS, text)
+    marks = re.findall(MARKS, text)
     if not whole:
         return float(last)
     if len(set(marks)) == 1 and len(last) == 3 and len(whole[0]) <= 3 and not whole[0].startswith("0"):
@@ -35,21 +39,31 @@ def number(text):
     return float("".join(whole) + "." + last)
 
 
+def currency_names(own):
+    """{what people write, in lowercase: the name it is saved with}. One name for each currency, and for the one of
+    the settings, the one it has there: with EXPENSE_CURRENCY=EUR, "12€" is saved as EUR."""
+    symbol = CURRENCIES.get(own.lower(), own)
+    return {own.lower(): own, **{name: own if its == symbol else its for name, its in CURRENCIES.items()}}
+
+
 def find_amount(text, currency):
-    """(match, amount, currency) of the amount in a text: the first number with a currency next to it or, if
-    there is none, the first number, in the given currency. None if there are no numbers."""
-    names = {**CURRENCIES, currency.lower(): currency}
+    """(amount, currency, the rest of the text) of the amount in a text: the first number with a currency next to
+    it or, if there is none, the first number, in the given currency. None if there are no numbers."""
+    names = currency_names(currency)
     any_name = "|".join(re.escape(name) for name in sorted(names, key=len, reverse=True))
-    # A number stuck to a letter is not one: 2x1, 3kg, A12.
-    pattern = re.compile(rf"(?<![\w.,])(?:({any_name})\s*)?(\d+(?:[.,]\d+)*)(?:\s*({any_name})(?!\w)|(?!\w))", re.I)
-    found = []
+    # A number stuck to a letter is not one: 2x1, 3kg, A12. After a symbol there can be one: 12€taxi.
+    pattern = re.compile(rf"(?<![\w.,])(?:({any_name})\s*)?(\d+(?:{MARKS}\d+)*)"
+                         rf"(?:\s*({any_name})(?:(?<!\w)|(?!\w))|(?!\w))", re.I)
+    text, found = CENTS.sub(r",\2\1", text), []
     for match in pattern.finditer(text):
         before, digits, after = match.groups()
         amount = number(digits)
         if amount is not None:
             found.append((match, amount, names[(after or before).lower()] if after or before else None))
-    best = next((f for f in found if f[2]), found[0] if found else None)
-    return best and (best[0], best[1], best[2] or currency)
+    if not found:
+        return None
+    match, amount, its_currency = next((f for f in found if f[2]), found[0])
+    return amount, its_currency or currency, text[:match.start()] + " " + text[match.end():]
 
 
 def parse(text, day, currency, uncategorized):
@@ -61,8 +75,8 @@ def parse(text, day, currency, uncategorized):
     found = find_amount(text, currency)
     if not found:
         return None
-    match, amount, currency = found
-    words = (text[:match.start()] + " " + text[match.end():]).strip(" -–:,;\n").split()
+    amount, currency, rest = found
+    words = rest.strip(" -–:,;\n").split()
     names = [word.strip(".,;:!?¡¿()\"'«»") for word in words]
     category = next((name for name in names if name[:1].isalpha()), names[0] if names else "").lower()
     return Expense(day, amount, currency, category or uncategorized, " ".join(words) or uncategorized)
@@ -85,14 +99,16 @@ def _month(row):
 
 
 def _amount(row, currency):
-    """(amount or None, currency) of a row, whoever wrote it."""
+    """(amount or None, currency) of a row, whoever wrote it. None if there is anything else in the cell: adding up
+    the 200 of "1 200 €" would be worse than saying that it can't be read."""
     value, named = row[1] if len(row) > 1 else "", _cell(row, 2)
+    named = currency_names(currency).get(named.lower(), named)
     if isinstance(value, (int, float)):
         return float(value), named or currency
     found = find_amount(value.strip().lstrip("-"), named or currency)
-    if not found:
+    if not found or found[2].strip():
         return None, named or currency
-    return -found[1] if value.strip().startswith("-") else found[1], named or found[2]
+    return -found[0] if value.strip().startswith("-") else found[0], named or found[1]
 
 
 def month_summary(rows, month, t, currency):
@@ -147,17 +163,15 @@ class Expenses:
         self.t = t
         self.now = now
         self.currency = currency
-        self.undo = undo
+        self.undo = undo or Undo(sheets, t)
 
     def log(self, text):
         """Saves the expense and returns the confirmation, or None if the text has no amount."""
         expense = parse(text, self.now().strftime("%Y-%m-%d"), self.currency, self.t("uncategorized"))
         if expense is None:
             return None
-        where = self.sheets.append(self.sheet, list(expense))
         what = f"{show(expense.amount)}{expense.currency} · {expense.note}"
-        if self.undo:
-            self.undo.remember(where, list(expense), what)
+        self.undo.append(self.sheet, list(expense), what)
         return self.t("expense_saved", what=what)
 
     def month(self, which=""):

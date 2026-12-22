@@ -159,6 +159,14 @@ class GoogleTest(unittest.TestCase):
                 self.run_with(fake, lambda: api.post(API, {}))
             self.assertTrue(ctx.exception.maybe)
 
+    def test_a_lost_answer_when_reading_leaves_no_doubt(self):
+        for call in (lambda api: api.get(API), lambda api: api.post(API, {}, again=True)):
+            fake = FakeUrlopen(token(), TimeoutError("timed out"), TimeoutError("timed out"), TimeoutError("timed out"))
+            api = google.Google("ID", "SECRET", "REFRESH")
+            with self.assertRaises(google.GoogleError) as ctx, self.assertLogs("google", "WARNING"):
+                self.run_with(fake, lambda: call(api))
+            self.assertFalse(ctx.exception.maybe)
+
     def test_post_sends_json(self):
         fake = FakeUrlopen(token(), {"updates": {}})
         self.run_with(fake, lambda: self.api.post(API, {"a": [1, "b"]}, {"x": "y"}))
