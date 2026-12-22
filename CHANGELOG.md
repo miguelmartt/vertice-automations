@@ -17,7 +17,8 @@ repeating anything, and says in plain words what is wrong. The agency toolkit ke
 site and sends recurring invoices.
 
 Your settings files work as they are: every new setting is optional. To update each template, `git pull`
-and run its `install.sh` again.
+and run its `install.sh` again. In a clone from before 1.0.0 `git pull` stops because of *divergent branches*
+(the history of the repo was rewritten on 2026-10-31): there, `git pull --rebase`, once.
 
 ### All the templates
 - **New: `--check`** tries the settings and every connection (Telegram, the mailbox, Google, Gemini, the
@@ -49,35 +50,56 @@ and run its `install.sh` again.
 - **Fixed**: RAM and CPU were always 0 % on Debian and Ubuntu servers with 2 GB or more.
 - **Fixed**: what can't be read is an error, not a zero: fail2ban or Docker stopped, a certificate that
   can't be read, no network to look for updates.
+- **Fixed**: false alerts. With the disk full, each one came with a "could not check" that was not true, and
+  a disk that is only mounted at times (the one for the backups) seemed to fill up and empty every time.
+- **Fixed**: `SERVICES` and `BACKUP_PREFIX` can be empty. They went back to `nginx` and `backup-`.
+- **Fixed**: the bans of the last 24 hours were not all counted when fail2ban had just rotated its log (on
+  AlmaLinux and the like) or writes it somewhere else.
+- **Fixed**: with Podman in place of Docker, a single container was enough for the daily report to fail. The
+  README says how to let the service see them.
 - **Fixed**: a probe that hung was left running as root after its time was up.
 - **Fixed**: UptimeRobot sends each alert only once, so if Telegram can't be reached at that moment it is
   kept and sent later.
 - **Fixed**: after a restart it could handle the last button or command again. Now it does not, and a
   "Yes, restart" pressed while the server had no network does nothing when it is back.
+- **Security**: the systemd unit leaves root, which is what the probes run as, only the capabilities they
+  need (no kernel modules, mounts, network or clock), and the bot can't see the processes of other users.
 
 ### `form-email-to-telegram`
 - **Fixed**: a message on the same line as its label (`Message: hello`) was lost, and an empty field took
   the next label as its value.
+- **Fixed**: if the visitor wrote a line that starts like `MESSAGE_END`, the rest of the message was lost.
+  Now it goes up to the last one.
+- **Fixed**: labels in bold (`<b>Name</b>: Ana`) or with an asterisk (`Name *`), the emails whose plain text
+  only says that there is a message, with the data in the HTML, and the ones with a big image inside.
 - **Fixed**: an email stays unread until Telegram takes it, whatever goes wrong, and it is not sent twice
-  if the connection drops before it is marked as read.
+  if the connection drops before it is marked as read, or if the mail server does not keep keywords.
 - **Fixed**: accents in the subject to look for, the folder and the password.
 - **New**: the names of the attached files, and a note when a text is cut because it is too long.
 - **Changed**: the emails that are not from the form are left exactly as they were.
 - **Changed**: with the mailbox failing it tries every 5 minutes instead of every minute, because many
   mail servers block whoever keeps trying a wrong password.
+- **Security**: a DKIM signature of another domain, written with odd characters, could pass for one of yours.
+  And as some mail servers say nothing about an email without a signature, the new setting `DKIM_CHECKED_BY`
+  has the name of the one whose word counts.
 
 ### `telegram-personal-assistant`
 - **New**: `/undo` deletes the last expense or link it saved, and `/month` takes any month (`/month 11`,
   `/month november`, `/month 2025-11`, `/month last`).
-- **Fixed**: `1.200` was saved as 1.2 and `1.234,56` as 1.234, and in `2 coffees 3€` the amount was 2.
+- **Fixed**: `1.200` was saved as 1.2, `1.234,56` as 1.234 and `1'50` as 1, and in `2 coffees 3€` the amount
+  was 2.
 - **Fixed**: `/month` added euros and dollars together. Now each currency has its own total, and rows
   typed by hand in the sheet count too.
-- **Fixed**: a feed with many news left the others out of the digest. Now they take turns, and the digest
-  says which ones could not be read.
-- **Fixed**: a link is saved even if Gemini fails, and links with accents or behind a 308 redirect work.
+- **Fixed**: a feed with many news left the others out of the digest, and one in an unusual encoding left you
+  without a digest. Now they take turns, and the digest says which ones could not be read.
+- **Fixed**: a link is saved even if Gemini fails or the page has something odd, links with accents or behind
+  a 308 redirect work, and a page that comes drop by drop does not hold up the bot for more than a minute.
 - **Changed**: the agenda leaves out the invitations you declined.
 - **Changed**: Google is asked again when the problem is temporary, except to add a row that may already
   be there: the bot tells you instead of writing it twice.
+- **Security**: no link previews. Telegram opens the first link of a message to make its preview, so an email
+  that fooled Gemini could have sent out what the others say, without you opening anything.
+- **Security**: the addresses of the feeds, which may have a key in them, do not go to the log.
 
 ### `client-agency-toolkit`
 - **New: availability.** The history of each site for the last 92 days, with its outages: a weekly summary
@@ -93,8 +115,8 @@ and run its `install.sh` again.
   and pageviews with the week before, and nobody gets the same one twice.
 - **New in the monitor**: a text that the page must have (`Label|URL|text`), and an alert when a certificate
   is about to expire. That one is on by default (`UPTIME_CERT_DAYS=0` turns it off).
-- **Changed**: a site that fails is checked twice more before you are told. If none answers and neither
-  does Telegram, it is the server that has no connection, and nobody counts as down.
+- **Changed**: a site that fails is checked twice more before you are told. If it does not answer and neither
+  does Telegram, it is the server that has no connection, and the site does not count as down.
 - **Fixed**: a site whose redirects went round in circles counted as up. So did, with Python 3.9 and 3.10,
   whatever was behind a 308 redirect.
 - **Fixed**: the installer did not restart the service after an update, and it wiped the pages of the
