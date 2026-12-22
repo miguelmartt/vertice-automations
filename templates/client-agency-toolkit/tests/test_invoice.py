@@ -104,8 +104,22 @@ class CommandTest(unittest.TestCase):
         self.assertEqual(logs.output, ["WARNING:invoice:The invoice 2026-001 did not go out to luis@example.com (550 No "
                                        "such user)", "INFO:invoice:Invoice 2026-001 sent to ana@example.com: €786.50"])
         self.assertIn("(not to luis@example.com)\n", self.main("--list")[1])
+        with self.assertRaises(mailer.MailError):
+            invoice.again("2026-001", self.settings, "luis@example.com")
         self.server()
-        invoice.again("2026-001", self.settings)
+        invoice.again("2026-001", self.settings, "eva@example.com")
+        self.assertIn("(not to luis@example.com)\n", self.main("--list")[1])
+        invoice.again("2026-001", self.settings, "luis@example.com")
+        out = self.main("--list")[1]
+        self.assertIn("<ana@example.com, luis@example.com>\n", out)
+        self.assertNotIn("(not to", out)
+
+        self.change(invoice_number="2026-002")
+        self.server(**{"rcpt TO:<luis": "550 No such user"})
+        with self.assertLogs("invoice", "WARNING"):
+            self.run_invoice()
+        self.server()
+        invoice.again("2026-002", self.settings)
         self.assertNotIn("(not to", self.main("--list")[1])
 
     def test_a_copy_is_kept(self):

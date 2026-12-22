@@ -342,6 +342,18 @@ class ScheduledTest(unittest.TestCase):
         self.assertEqual(self.told, [("a@example.com, b@example.com", "2026-11-01"),
                                      ("a@example.com, b@example.com", "2026-11-08")])
 
+    def test_two_doubts_about_the_same_report(self):
+        """With an address that was added while Telegram was out of reach."""
+        self.telegram_works = False
+        lost = {"side_effect": MailError("the server stopped answering", maybe=True)}
+        more = Config(PLAUSIBLE, REPORT_TO="a@example.com, b@example.com, c@example.com")
+        for settings in (self.SETTINGS, more):
+            with self.assertRaises(OSError), self.assertLogs("report", "WARNING"):
+                self.send(settings=settings, answer=lost)
+        self.telegram_works = True
+        self.assertIsNone(self.send(settings=more))
+        self.assertEqual(self.told, [("a@example.com, b@example.com, c@example.com", "2026-11-01")])
+
     def test_a_new_address_gets_it_too(self):
         self.send()
         settings = Config(PLAUSIBLE, REPORT_TO="a@example.com, c@example.com")

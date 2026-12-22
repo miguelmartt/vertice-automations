@@ -377,7 +377,7 @@ def send_scheduled(settings, name, when, state, tell):
             if not e.maybe:
                 raise
             log.warning("The report may not have arrived: %s", e)
-            doubts[until] = mailer.listed(pending)
+            doubts[until] = ", ".join(filter(None, (doubts.get(until), mailer.listed(pending))))
         done = [*done, *(address.addr_spec for address in pending if address.addr_spec not in refused)]
         save()
     for day, to in list(doubts.items()):

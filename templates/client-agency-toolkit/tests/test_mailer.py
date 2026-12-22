@@ -51,11 +51,19 @@ class AddressesTest(unittest.TestCase):
 
     def test_a_mailbox_of_the_mail_server_itself(self):
         """Only without security: with a server on the internet, a name on its own is an address that is not finished."""
-        found = mailer.recipients(Config(REPORT_TO="root", SMTP_SECURITY="none"), "REPORT_TO")
-        self.assertEqual(mailer.listed(found), "root")
-        for wrong in (Config(REPORT_TO="root"), Config(REPORT_TO="ana, root", SMTP_SECURITY="none")):
+        for to in ("root", "root, ana@example.com", "ana@example.com, web-master, root"):
+            found = mailer.recipients(Config(REPORT_TO=to, SMTP_SECURITY="none"), "REPORT_TO")
+            self.assertEqual(mailer.listed(found), to)
             with self.assertRaises(ConfigError):
-                mailer.recipients(wrong, "REPORT_TO")
+                mailer.recipients(Config(REPORT_TO=to), "REPORT_TO")
+        with self.assertRaises(ConfigError):
+            mailer.recipients(Config(REPORT_TO="Ana Pérez, root", SMTP_SECURITY="none"), "REPORT_TO")
+
+    def test_the_name_of_the_sender_may_look_like_anything(self):
+        for name in ("J.M.Pérez, S.L.", "Site.com, Inc.", "luis.example.com, Ana", "Acme, S.L."):
+            for security in ("starttls", "none"):
+                found = mailer.sender(Config(SMTP_FROM=f"{name} <me@example.com>", SMTP_SECURITY=security))
+                self.assertEqual((found.display_name, found.addr_spec), (name, "me@example.com"))
 
     def test_the_sender_is_only_one(self):
         self.assertEqual(mailer.sender(Config(SMTP_FROM="Co, S.L. <me@example.com>")).addr_spec, "me@example.com")
