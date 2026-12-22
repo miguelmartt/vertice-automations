@@ -38,12 +38,13 @@ No paid SaaS: PDFs are rendered on your own server and the stats come from your 
   a page without the text you said it should have is *down*, HTTP ≥ 400 is a *warning*, anything else is
   *up* (redirects are followed). A site that gets worse is **checked twice more**, 10 and 30 seconds
   later, before saying so. You get **one alert per change**: when a site goes down, turns into a warning
-  or recovers, never on every check, and a restart does not repeat it. If no site answers and Telegram
-  can't be reached either, it is your server that has no connection: nobody is marked as down.
+  or recovers, never on every check, and a restart does not repeat it. If a site does not answer and
+  Telegram can't be reached either, it is your server that has no connection: it is not marked as down.
 - **Report**: covers the `REPORT_DAYS` (7) full days before the day it is sent, so on a Monday it is the
   previous Monday to Sunday. If it can't be sent (Plausible down, the server off...) it is tried again over
   the next hours, and it still covers the same days. Nobody gets the same report twice: if the mail
-  server refuses one of the addresses, only that one is tried again.
+  server refuses one of the addresses, only that one is tried again. And if the connection is lost halfway,
+  so that nobody knows whether it went out, you get the command to send it again.
 - **Invoices**: totals are computed with exact decimals (each line rounded to cents, VAT and
   withholding on the subtotal, half up). A copy of each invoice stays on the server, and the **same
   number is never sent twice** unless you ask for it.
@@ -94,7 +95,8 @@ and copy it into `PLAUSIBLE_API_KEY`. `PLAUSIBLE_SITE_ID` is the site's domain a
 Plausible (`example.com`). Self-hosted Plausible: also set `PLAUSIBLE_URL` to your instance. On
 Plausible Cloud, check that your plan includes the Stats API.
 
-Put the client's address in `REPORT_TO` (several, comma-separated, are fine).
+Put the client's address in `REPORT_TO`. Several, separated by commas, are fine, and so are their names:
+`Ana <ana@example.com>, luis@example.com`.
 
 **Umami instead?** Set `ANALYTICS_PROVIDER=umami`, `UMAMI_API_URL` (`https://api.umami.is/v1` for
 Umami Cloud, `https://umami.example.com/api` for self-hosted), `UMAMI_WEBSITE_ID` (Settings >
@@ -218,7 +220,7 @@ points it to another one.
 | `invoice_number` | yes | Shown on the invoice, in the subject and in the PDF name. `{year}-{n:03}` is the next free number of the year: `2027-001`, `2027-002`... |
 | `first_number` | no | With `{n}`: the number to start at if you already have some, like `2026-015`. |
 | `seller_name`, `seller_taxid`, `seller_address` | name | Your details. |
-| `client_name`, `client_taxid`, `client_address`, `client_email` | name, email | `client_email` is where it is sent. |
+| `client_name`, `client_taxid`, `client_address`, `client_email` | name, email | `client_email` is where it is sent: an address, or several separated by commas. |
 | `items` | yes | Lines with `desc`, `qty` and `price` (numbers or strings like `"49.95"`). |
 | `tax_rate` | no | VAT percentage, for example `21`. Default `0`. |
 | `withholding_rate` | no | Percentage that the client withholds and pays for you (the Spanish IRPF, for example `15`). It is subtracted. |
@@ -265,7 +267,10 @@ and `{month}` is the month it was due. The service looks at the folder every day
 nothing needs a restart, and tells you on Telegram about each invoice it sends. To stop one, delete its
 file or give it an `end`.
 
-- **Nothing goes out for the past**: a file with an old `start` begins with its next date.
+- **Nothing goes out for the past**: a file counts from the day you write it, so with an old `start` it
+  begins with its next date. If dates went by before the service first saw the file (it was not running, or
+  the file comes from another server), it does not send those: it asks you. It also asks if the client
+  already has an invoice for that day from a file that is gone: you may have renamed it.
 - If one can't be sent on its day (Gotenberg is down, the server is off...) it is tried again for a week,
   and you are told. After that it does not go out on its own: you get the command to send it.
 - If you also make invoices with another program, give these their own series (`R{year}-{n:03}`):

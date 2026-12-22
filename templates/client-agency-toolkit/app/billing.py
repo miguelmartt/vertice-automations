@@ -49,6 +49,13 @@ def lines(data, key):
     return "\n".join(map(str, value)).strip() if isinstance(value, list) else str(value).strip()
 
 
+def recipients(client_email):
+    try:
+        return mailer.addresses(client_email)
+    except ValueError as e:
+        raise InvoiceError(f"client_email: {e}") from None
+
+
 def amount(value, field):
     if value is None or isinstance(value, bool):
         raise InvoiceError(f"{field} must be a number")
@@ -239,6 +246,14 @@ def language(settings, data):
     return messages.load(text(data, "language") or settings.get_str("LANGUAGE", "en"))
 
 
+class Already(InvoiceError):
+    """There is a copy of this invoice, so it is not sent."""
+
+    def __init__(self, record):
+        super().__init__(already(record))
+        self.record = record
+
+
 def issue(data, settings, issued, issued_on=None, about=None, recurring=None):
     """Makes the PDF, emails it to the client and keeps a copy of both. Returns the record of the copy.
 
@@ -248,11 +263,15 @@ def issue(data, settings, issued, issued_on=None, about=None, recurring=None):
     """
     texts = language(settings, data)
     with issued.locked():
+        kept = issued.find(recurring) if recurring else None  # by hand and by the service, at the same time
+        if kept:
+            raise Already(kept)
         data = prepare(data, texts, issued, issued_on, about)
         number, to = data["invoice_number"], text(data, "client_email", required=True)
-        kept = issued.get(number)
+        recipients(to)
+        kept = issued.get(number) or (None if recurring else _in_doubt(data, issued))
         if kept:
-            raise InvoiceError(already(kept))
+            raise Already(kept)
         _, pdf = make_pdf(settings, data, texts)
         record = {"number": number, "date": data["date"], "client": text(data, "client_name"), "to": to,
                   "total": total(data, texts), "status": SENDING, "sent": None, "recurring": recurring, "data": data}
@@ -262,10 +281,21 @@ def issue(data, settings, issued, issued_on=None, about=None, recurring=None):
         except Exception as e:
             if not getattr(e, "maybe", False):
                 issued.forget(number)
+            elif issued.get(number):
+                raise mailer.MailError(f"{e}: {already(record)}", True) from None
             raise
         record.update(status=SENT, sent=datetime.now().astimezone().isoformat(timespec="seconds"))
         issued.keep(record)
         return record
+
+
+def _in_doubt(data, issued):
+    """The copy of this same invoice, if it may have gone out or not. With {n} the second try would have a number of
+    its own, and the client two invoices."""
+    def what(data):
+        return json.dumps({**data, "invoice_number": None, "date": None}, sort_keys=True, default=str)
+    return next((record for record in issued.all() if record["status"] == SENDING and not record.get("recurring")
+                 and what(record["data"]) == what(data)), None)
 
 
 def already(record):
@@ -278,17 +308,16 @@ def already(record):
 
 
 def send(settings, record, pdf, texts):
-    number, to = record["number"], record["to"]
+    number = record["number"]
     refused = mailer.send(
         settings,
-        [to],
+        recipients(record["to"]),
         texts["invoice_subject"].format(number=number),
         texts["invoice_body"].format(client=record["client"], number=number),
         attachments=[(file_name(texts, number), pdf, "application/pdf")],
-        copy_to=settings.get_list("INVOICE_COPY_TO"),
-        reference="invoice-" + re.sub(r"[^A-Za-z0-9]+", "-", number),
+        copy_to=mailer.recipients(settings, "INVOICE_COPY_TO"),
+        # While nobody knows whether they have it, they must not see it twice. If they lost it, they have to.
+        reference=f"invoice {number}" if record["status"] == SENDING else None,
     )
-    if to in refused:  # only the copy went out
-        raise mailer.MailError(f"{to}: {refused[to]}")
     for address, why in refused.items():
-        log.warning("The copy of the invoice %s did not go out to %s: %s", number, address, why)
+        log.warning("The invoice %s did not go out to %s: %s", number, address, why)

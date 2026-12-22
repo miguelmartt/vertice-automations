@@ -39,12 +39,13 @@ Sin SaaS de pago: los PDF se generan en tu servidor y los datos salen de tu anal
   página sin el texto que le has dicho que tiene que tener es *caída*, HTTP ≥ 400 es *aviso* y lo demás
   está *bien* (sigue las redirecciones). Cuando una web empeora, **la comprueba dos veces más**, a los 10 y
   a los 30 segundos, antes de decirlo. Recibes **un aviso por cambio**: cuando una web se cae, pasa a aviso
-  o se recupera, nunca en cada comprobación, y un reinicio no lo repite. Si no contesta ninguna web y
-  tampoco se puede llegar a Telegram, es tu servidor el que está sin conexión: no se da por caída a nadie.
+  o se recupera, nunca en cada comprobación, y un reinicio no lo repite. Si una web no contesta y tampoco
+  se puede llegar a Telegram, es tu servidor el que está sin conexión: no se da por caída.
 - **Informe**: cubre los `REPORT_DAYS` (7) días completos anteriores al día de envío, así que un lunes va
   del lunes al domingo anteriores. Si no se puede enviar (Plausible caído, el servidor apagado...) se
   vuelve a intentar durante las horas siguientes, y sigue cubriendo los mismos días. Nadie recibe dos
-  veces el mismo informe: si el servidor de correo rechaza una de las direcciones, solo se reintenta esa.
+  veces el mismo informe: si el servidor de correo rechaza una de las direcciones, solo se reintenta esa. Y
+  si se corta la conexión a medias, y nadie sabe si ha salido, te llega el comando para enviarlo otra vez.
 - **Facturas**: los totales se calculan con decimales exactos (cada línea redondeada a céntimos, y el
   IVA y la retención sobre la base, redondeando la mitad hacia arriba). En el servidor queda una copia de
   cada factura, y **el mismo número no se envía dos veces** si no lo pides tú.
@@ -95,7 +96,8 @@ y cópiala en `PLAUSIBLE_API_KEY`. `PLAUSIBLE_SITE_ID` es el dominio de la web t
 Plausible (`example.com`). Si tienes Plausible autoalojado, pon también tu instancia en
 `PLAUSIBLE_URL`. En Plausible Cloud, comprueba que tu plan incluye la Stats API.
 
-Pon el correo del cliente en `REPORT_TO` (puedes poner varios, separados por comas).
+Pon el correo del cliente en `REPORT_TO`. Puedes poner varios, separados por comas, y también sus nombres:
+`Ana <ana@example.com>, luis@example.com`.
 
 **¿Usas Umami?** Pon `ANALYTICS_PROVIDER=umami`, `UMAMI_API_URL` (`https://api.umami.is/v1` en Umami
 Cloud, `https://umami.example.com/api` si es autoalojado), `UMAMI_WEBSITE_ID` (Settings > Websites >
@@ -220,7 +222,7 @@ indicarle otro.
 | `invoice_number` | sí | Sale en la factura, en el asunto y en el nombre del PDF. `{year}-{n:03}` es el siguiente número libre del año: `2027-001`, `2027-002`... |
 | `first_number` | no | Con `{n}`: el número por el que empezar si ya tienes algunas, como `2026-015`. |
 | `seller_name`, `seller_taxid`, `seller_address` | el nombre | Tus datos (razón social, NIF, dirección). |
-| `client_name`, `client_taxid`, `client_address`, `client_email` | nombre y email | `client_email` es a donde se envía. |
+| `client_name`, `client_taxid`, `client_address`, `client_email` | nombre y email | `client_email` es a donde se envía: una dirección, o varias separadas por comas. |
 | `items` | sí | Líneas con `desc`, `qty` y `price` (números o textos como `"49.95"`). |
 | `tax_rate` | no | Porcentaje de IVA, por ejemplo `21`. Por defecto `0`. |
 | `withholding_rate` | no | Porcentaje de retención de IRPF, por ejemplo `15`. Se resta. |
@@ -267,7 +269,11 @@ sudo python3 /opt/agency-toolkit/app/invoice.py /etc/agency-toolkit/recurring/cl
 nada necesita un reinicio, y te avisa por Telegram de cada factura que envía. Para parar una, borra su
 fichero o ponle un `end`.
 
-- **No sale nada del pasado**: un fichero con un `start` antiguo empieza por su próxima fecha.
+- **No sale nada del pasado**: un fichero cuenta desde el día en que lo escribes, así que con un `start`
+  antiguo empieza por su próxima fecha. Si pasaron fechas antes de que el servicio viera el fichero por
+  primera vez (no estaba en marcha, o viene de otro servidor), esas no las manda: te pregunta. También
+  pregunta si el cliente ya tiene una factura de ese día de un fichero que ya no está: quizá le has
+  cambiado el nombre.
 - Si una no se puede enviar en su día (Gotenberg caído, el servidor apagado...) se vuelve a intentar
   durante una semana, y te avisa. Después ya no sale sola: te llega el comando para enviarla.
 - Si también haces facturas con otro programa, dales a estas su propia serie (`R{year}-{n:03}`): el

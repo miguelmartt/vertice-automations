@@ -9,8 +9,7 @@ import calendar
 import itertools
 import logging
 import os
-import shlex
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 import billing
 import files
@@ -72,60 +71,115 @@ def key(name, day):
     return f"{name} {day}"
 
 
-class Recurring:
-    """The job of every day. tell(text) sends a Telegram message, and today() is the date where I am.
+def about(record):
+    """The (name, date) of a recurring invoice already issued. (None, None) if it is not one."""
+    name, _, day = (record.get("recurring") or "").rpartition(" ")
+    return (name, date.fromisoformat(day)) if name else (None, None)
 
-    Nothing goes out twice: the state has the last date that was dealt with for each file and, if the state got
-    lost, the copy of each invoice says which date it was for. Nothing goes out for the past either: a new
-    file counts from the day it was written, and what could not be sent in LATE days is left for me to decide.
+
+class Recurring:
+    """The job of every day. tell(text) sends a Telegram message, and now() is the time where I am.
+
+    The state has a date for each file: what was due up to that day is dealt with. It follows the calendar, so
+    a new file, or a change in one, counts from then on: nothing goes out for the past. And nothing goes out
+    twice: if the state got lost, the copy of each invoice says which date it was for.
+
+    What I can't be sure of is for me to decide, and never skipped in silence: the dates from before a file was
+    seen here, what could not be sent in LATE days, and an invoice that may be the one of a file that is gone.
     """
 
-    def __init__(self, settings, state, issued, tell, today):
+    def __init__(self, settings, state, issued, tell, now):
         self.settings = settings
         self.state = state
         self.issued = issued
         self.tell = tell
-        self.today = today
+        self.now = now
+
+    def today(self):
+        return self.now().date()
 
     def run(self):
-        found, broken = in_folder(self.settings), []
-        seen = self.state.get("recurring") or {}
-        seen = {name: seen.get(name) or self._since(path) for name, path in found}
+        found, broken = in_folder(self.settings), {}
+        seen = self.state.get("recurring") or {}  # {name: {"after": the last date dealt with}}
+        seen = {name: seen[name] for name, _ in found if name in seen}
         self._save(seen)
         for name, path in found:
             try:
-                data = load(path)
-                while True:
-                    day = next_date(data, date.fromisoformat(seen[name]))
-                    if day is None or day > self.today():
-                        break
-                    self._deal_with(name, path, data, day)
-                    seen[name] = day.isoformat()
+                if name not in seen:
+                    seen[name] = self._first_look(name, path)
                     self._save(seen)
+                self._deal_with(name, path, seen)
             except Exception as e:  # one that is wrong must not stop the others
                 log.exception("Recurring invoice %s", name)
-                broken.append(f"{name}: {e}")
+                broken[name] = str(e)
         if broken:
-            raise InvoiceError(" · ".join(broken))
+            error = InvoiceError(" · ".join(f"{name}: {why}" for name, why in broken.items()))
+            error.parts = list(broken)  # for the scheduler: I am told again when it is another one that fails
+            raise error
 
-    def _since(self, path):
-        """A new file counts from the day it was written, which was yesterday if it missed the job of the day. One
-        that is older (it had another name, or came from another server) counts from today."""
-        yesterday = self.today() - timedelta(days=1)
-        new = date.fromtimestamp(os.path.getmtime(path)) == yesterday
-        return (yesterday - timedelta(days=new)).isoformat()
+    def _first_look(self, name, path):
+        """Where to start with a file that is not in the state: today, or yesterday if it was written then, too late
+        for the job of that day. If it is the state that got lost, at its last invoice (not at one sent by hand
+        ahead of its date). "ask": what is before that is for me to say."""
+        today, yesterday = self.today(), self.today() - timedelta(days=1)
+        sent = [day for day in self._sent(name) if day <= today]
+        written = datetime.fromtimestamp(os.path.getmtime(path), self.now().tzinfo).date()
+        first = max(sent) if sent else yesterday if written == yesterday else today
+        return {"after": str(first - timedelta(days=1)), "ask": True}
 
-    def _deal_with(self, name, path, data, day):
+    def _deal_with(self, name, path, seen):
+        data, today = load(path), self.today()
+        after = date.fromisoformat(seen[name]["after"])
+        if seen[name].get("ask"):
+            self._ask(name, path, data, after)
+        for day in itertools.takewhile(lambda day: day <= today, dates(data)):
+            if day > after:
+                self._send(name, path, data, day)
+                seen[name] = {"after": str(day)}
+                self._save(seen)
+        # Not today, in case the file is changed later on.
+        seen[name] = {"after": max(seen[name]["after"], str(today - timedelta(days=1)))}
+        self._save(seen)
+
+    def _ask(self, name, path, data, until):
+        """About the dates up to that one that have no invoice, in a single message."""
+        known = {*self._sent(name), *self._gone(data)}
+        days = [day for day in itertools.takewhile(lambda day: day <= until, dates(data)) if day not in known]
+        if days:
+            texts = billing.language(self.settings, {})
+            shown = ("… " if len(days) > 12 else "") + ", ".join(day.strftime(texts["date_format"]) for day in days[-12:])
+            by_hand = files.command("invoice.py", path, "--due", str(days[-1]))
+            self.tell(texts["invoice_unknown"].format(name=name, dates=shown, command=by_hand))
+
+    def _sent(self, name):
+        """The dates of this recurring invoice that have a copy."""
+        return [day for sent_as, day in map(about, self.issued.all()) if sent_as == name]
+
+    def _gone(self, data):
+        """{date: record} of the invoices of this client whose file is no longer here. It may be this one, that had
+        another name."""
+        here, client = {name for name, _ in in_folder(self.settings)}, billing.text(data, "client_email")
+        records = [record for record in self.issued.all() if record.get("to") == client]
+        return {day: record for record in records for name, day in [about(record)] if name and name not in here}
+
+    def _send(self, name, path, data, day):
         texts = billing.language(self.settings, {})
+        by_hand = files.command("invoice.py", path, "--due", str(day))
         record = self.issued.find(key(name, day))
         if record is None:
+            other = self._gone(data).get(day)
+            if other:  # the same one with another name, or another one: better ask than send it twice
+                self.tell(texts["invoice_other"].format(name=name, date=day.strftime(texts["date_format"]),
+                                                        command=by_hand, **_shown(other)))
+                return
             if (self.today() - day).days > LATE:
-                self.tell(texts["invoice_missed"].format(
-                    name=name, date=day.strftime(texts["date_format"]), days=LATE,
-                    command=command(path, "--due", str(day))))
+                self.tell(texts["invoice_missed"].format(name=name, date=day.strftime(texts["date_format"]),
+                                                         days=LATE, command=by_hand))
                 return
             try:
                 record = billing.issue(data, self.settings, self.issued, self.today(), day, key(name, day))
+            except billing.Already as e:  # by hand, at this very moment
+                record = e.record
             except mailer.MailError as e:
                 if not e.maybe:
                     raise
@@ -137,7 +191,8 @@ class Recurring:
                 except Exception as e:  # it is sent, and that is what counts
                     log.warning("Could not say on Telegram that the invoice was sent: %s", e)
         if record["status"] == SENDING:
-            self.tell(texts["invoice_maybe"].format(command=command("--again", record["number"]), **_shown(record)))
+            again = files.command("invoice.py", "--again", record["number"])
+            self.tell(texts["invoice_maybe"].format(command=again, **_shown(record)))
 
     def _save(self, seen):
         try:
@@ -148,8 +203,3 @@ class Recurring:
 
 def _shown(record):
     return {name: record[name] for name in ("number", "client", "to", "total")}
-
-
-def command(*args):
-    """The command to do it by hand."""
-    return " ".join(["sudo python3", *map(shlex.quote, (os.path.join(files.APP, "invoice.py"), *args))])

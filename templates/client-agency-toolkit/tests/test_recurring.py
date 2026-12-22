@@ -5,7 +5,7 @@ import sys
 import tempfile
 import time
 import unittest
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "app"))
@@ -68,7 +68,7 @@ class RecurringTest(unittest.TestCase):
         self.folder = tmp.name
         self.state = os.path.join(tmp.name, "state.json")
         os.mkdir(os.path.join(tmp.name, "recurring"))
-        self.today = date(2026, 12, 28)
+        self.today, self.zone = date(2026, 12, 28), None
         self.told, self.telegram_works = [], True
         self.server()
         patch = mock.patch("gotenberg.html_to_pdf", return_value=b"%PDF")
@@ -104,7 +104,7 @@ class RecurringTest(unittest.TestCase):
         for day in days or [self.today]:
             self.today = day
             recurring.Recurring(self.settings, State(self.state), Issued(self.folder), self.tell,
-                                lambda: self.today).run()
+                                lambda: datetime(*self.today.timetuple()[:3], 9, tzinfo=self.zone)).run()
 
     def sent(self):
         return [(record["number"], record["date"], record["recurring"]) for record in Issued(self.folder).all()]
@@ -148,7 +148,103 @@ class RecurringTest(unittest.TestCase):
         self.run_job()
         os.rename(path, os.path.join(self.folder, "recurring", "client-z.json"))
         self.run_job(date(2026, 12, 29), date(2026, 12, 30))
-        self.assertEqual(len(self.sent()), 1)
+        self.assertEqual((len(self.sent()), len(self.told)), (1, 1))
+        self.run_job(date(2027, 1, 28))
+        self.assertEqual(self.sent()[1], ("2027-001", "2027-01-28", "client-z 2027-01-28"))
+
+    def test_saved_with_another_name(self):
+        """The same day it went out, so it looks like a new one. It could be another one, though."""
+        path = self.write(start="2026-12-28")
+        self.run_job()
+        os.remove(path)
+        path = self.write("client-z", start="2026-12-28", written=self.today)
+        self.telegram_works = False
+        with self.assertRaises(InvoiceError), self.assertLogs("recurring", "ERROR"):
+            self.run_job(date(2026, 12, 29))
+        self.telegram_works = True
+        self.run_job(date(2026, 12, 29), date(2026, 12, 30))
+        self.assertEqual((len(self.sent()), len(self.smtp.received)), (1, 1))
+        self.assertEqual(self.told[1:], ["❓ client-z: Client Name already has an invoice for 2026-12-28, 2026-001, from a "
+                                         "file that is no longer here. If this is another one, send it with:\n"
+                                         + files.command("invoice.py", path, "--due", "2026-12-28")])
+
+    def test_two_for_the_same_client(self):
+        self.write("hosting")
+        self.write("support")
+        self.run_job(date(2026, 12, 31), date(2027, 1, 1))
+        self.assertEqual([about for _, _, about in self.sent()], ["hosting 2027-01-01", "support 2027-01-01"])
+
+    def test_dates_from_before_it_was_seen(self):
+        """The file was there, but the service was not running."""
+        path = self.write(start="2026-10-05", written=date(2026, 10, 1))
+        self.telegram_works = False
+        with self.assertRaises(InvoiceError), self.assertLogs("recurring", "ERROR"):
+            self.run_job()
+        self.telegram_works = True
+        self.run_job(date(2026, 12, 30), date(2026, 12, 31))
+        self.assertEqual(self.sent(), [])
+        self.assertEqual(self.told, ["❓ client-a: I can't tell whether the invoices of 2026-10-05, 2026-11-05, 2026-12-05 "
+                                     "went out, because they are from before I first saw this file. If one did not, "
+                                     "send it with its date:\n"
+                                     + files.command("invoice.py", path, "--due", "2026-12-05")])
+        self.run_job(date(2027, 1, 5))
+        self.assertEqual(self.sent(), [("2027-001", "2027-01-05", "client-a 2027-01-05")])
+
+    def test_a_new_file_that_starts_long_ago(self):
+        self.write(start="2025-01-15", written=self.today)
+        self.run_job(self.today, date(2026, 12, 29))
+        (text,) = self.told
+        self.assertIn("the invoices of … 2026-01-15, 2026-02-15, ", text)
+        self.assertIn(", 2026-12-15 went out", text)
+
+    def test_corrected_before_it_was_seen(self):
+        """Written on its day, after the job, and touched the morning after: the date of the file says nothing."""
+        self.write(start="2026-12-28", written=date(2026, 12, 29))
+        self.run_job(date(2026, 12, 29), date(2026, 12, 30))
+        self.assertEqual(self.sent(), [])
+        self.assertEqual(len(self.told), 1)
+        self.assertIn("the invoices of 2026-12-28 went out", self.told[0])
+
+    def test_a_change_counts_from_its_day_on(self):
+        for before, after, first in (
+                (dict(every="year", start="2026-06-01"), dict(every="month"), "2027-02-01"),
+                (dict(every="quarter", start="2026-12-29"), dict(every="month", start="2026-10-29"), "2027-01-29"),
+                (dict(start="2026-10-20", end="2026-11-30"), dict(end=""), "2027-01-20")):
+            with self.subTest(before):
+                self.setUp()
+                self.write(**before)
+                days = [self.today + timedelta(days=n) for n in range(40)]
+                self.run_job(*days[:12])
+                self.told.clear()
+                count = len(self.sent())
+                self.write(**{**before, **after})
+                self.run_job(*days[12:])
+                self.assertEqual([about[-10:] for _, _, about in self.sent()[count:]], [first])
+                self.assertEqual(len(self.told), 1)  # the one that says it was sent
+
+    def test_what_is_due_the_day_it_is_seen(self):
+        self.write(start="2026-11-28", written=date(2026, 11, 20))
+        self.run_job()
+        self.assertEqual(self.sent(), [("2026-001", "2026-12-28", "client-a 2026-12-28")])
+        self.assertIn("the invoices of 2026-11-28 went out", self.told[0])
+
+    def test_wrong_when_it_was_first_seen(self):
+        self.write(start="2026-12-20", written=date(2026, 12, 15), every="fortnight")
+        with self.assertRaises(InvoiceError), self.assertLogs("recurring", "ERROR"):
+            self.run_job()
+        self.write(start="2026-12-20", written=date(2026, 12, 28))
+        self.run_job(date(2026, 12, 29), date(2026, 12, 30))
+        (text,) = self.told
+        self.assertTrue(text.endswith("--due 2026-12-20"))
+
+    def test_the_day_it_was_written_is_the_one_where_i_am(self):
+        """At eight in the evening of the 31st there, the server says that it is already the 1st."""
+        path = self.write(start="2026-12-31")
+        written = datetime(2027, 1, 1, 2, tzinfo=timezone.utc).timestamp()
+        os.utime(path, (written, written))
+        self.zone = timezone(timedelta(hours=-6))
+        self.run_job(date(2027, 1, 1))
+        self.assertEqual(self.sent(), [("2027-001", "2027-01-01", "client-a 2026-12-31")])
 
     def test_a_few_days_without_being_able_to(self):
         self.write()
@@ -175,7 +271,7 @@ class RecurringTest(unittest.TestCase):
         self.assertEqual(self.sent(), [])
         self.assertEqual(self.told, ["⚠️ client-a: the invoice of 2027-01-01 was not sent in 7 days, and now I won't send it "
                                      "on my own. If you have not sent it, do it with:\n"
-                                     + recurring.command(path, "--due", "2027-01-01")])
+                                     + files.command("invoice.py", path, "--due", "2027-01-01")])
         self.assertTrue(self.told[0].endswith("--due 2027-01-01"))
         self.run_job(date(2027, 2, 1))
         self.assertEqual(len(self.sent()), 1)
@@ -185,7 +281,28 @@ class RecurringTest(unittest.TestCase):
         self.run_job(date(2026, 12, 31), date(2027, 1, 1))
         os.remove(self.state)
         self.run_job(date(2027, 1, 1), date(2027, 1, 2))
-        self.assertEqual((len(self.sent()), len(self.smtp.received)), (1, 1))
+        self.assertEqual((len(self.sent()), len(self.smtp.received), len(self.told)), (1, 1, 1))
+
+    def test_the_state_got_lost_with_one_to_send(self):
+        self.write()
+        self.run_job(date(2026, 12, 31), date(2027, 1, 1))
+        self.pdfs.side_effect = GotenbergError("Could not reach Gotenberg")
+        with self.assertRaises(InvoiceError), self.assertLogs("recurring", "ERROR"):
+            self.run_job(date(2027, 2, 1))
+        self.pdfs.side_effect = None
+        os.remove(self.state)
+        self.run_job(date(2027, 2, 2))
+        self.assertEqual(self.sent()[1:], [("2027-002", "2027-02-02", "client-a 2027-02-01")])
+
+    def test_the_state_got_lost_after_sending_one_ahead(self):
+        path = self.write()
+        self.run_job(date(2026, 12, 31), date(2027, 1, 1))
+        billing.issue(recurring.load(path), self.settings, Issued(self.folder), date(2027, 1, 10), date(2027, 3, 1),
+                      "client-a 2027-03-01")
+        os.remove(self.state)
+        self.run_job(date(2027, 1, 11), date(2027, 2, 1), date(2027, 3, 1), date(2027, 4, 1))
+        self.assertEqual([about for _, _, about in self.sent()],
+                         [f"client-a 2027-0{month}-01" for month in (1, 3, 2, 4)])
 
     def test_sent_by_hand(self):
         self.write()
@@ -194,6 +311,20 @@ class RecurringTest(unittest.TestCase):
         billing.issue(data, self.settings, Issued(self.folder), date(2026, 12, 31), date(2027, 1, 1),
                       "client-a 2027-01-01")
         self.run_job(date(2027, 1, 1))
+        self.assertEqual((len(self.sent()), self.told), (1, []))
+
+    def test_by_hand_at_the_same_time(self):
+        self.write()
+        self.run_job()
+        first = billing.issue
+
+        def slower(*args):
+            first(*args)  # the command, that was there before
+            return first(*args)
+
+        with mock.patch.object(billing, "issue", slower):
+            self.run_job(date(2027, 1, 1))
+        self.run_job(date(2027, 1, 2))
         self.assertEqual((len(self.sent()), self.told), (1, []))
 
     def test_when_nobody_knows_whether_it_was_sent(self):
@@ -236,6 +367,7 @@ class RecurringTest(unittest.TestCase):
         self.assertIn("client-a: every must be month, quarter, year, not 'fortnight'", text)
         self.assertIn("client-c: tax_rate must be a number", text)
         self.assertIn("client-d.json is not valid JSON", text)
+        self.assertEqual(raised.exception.parts, ["client-a", "client-c", "client-d"])
 
     def test_the_last_one(self):
         self.write(end="2027-01-31")

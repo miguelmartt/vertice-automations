@@ -63,14 +63,23 @@ class Pages(http.server.BaseHTTPRequestHandler):
         path = self.path.strip("/")
         if path == "hang-up":
             return
+        if path == "cookie" and "seen=yes" not in self.headers.get("Cookie", ""):
+            self.send_response(302)
+            self.send_header("Set-Cookie", "seen=yes; Path=/")
+            self.send_header("Location", "/cookie")
+            self.end_headers()
+            return
         self.send_response(int(path) if path.isdigit() else 200)
         if path in ("302", "308"):
             self.send_header("Location", "/302" if path == "302" else "/hours")
-        self.send_header("Content-Type", "text/html; charset=" + ("no-such" if path == "charset" else "iso-8859-1"))
+        charset = "" if path == "meta" else "; charset=" + ("no-such" if path == "charset" else "iso-8859-1")
+        self.send_header("Content-Type", "text/html" + charset)
         self.end_headers()
         page = "<p>Horario\n de apertura &amp; caf\xe9</p>".encode("latin-1")
         if path in ("hours", "charset", "a%C3%B1o"):
             self.wfile.write(page)
+        elif path == "meta":
+            self.wfile.write(b'<meta http-equiv="Content-Type" content="text/html; charset=ISO-8859-1">' + page)
         elif path == "gzip":
             self.wfile.write(gzip.compress(page))
         elif path == "drops":
@@ -111,6 +120,10 @@ class CheckTest(unittest.TestCase):
         self.assertEqual(self.check("200", "Horario"), Result(DOWN, 200, "text missing"))
         for path in ("gzip", "charset", "año"):  # compressed without asking, a charset that does not exist, and accents
             self.assertEqual(self.check(path, "Horario de apertura"), Result(UP, 200, None), path)
+        self.assertEqual(self.check("meta", "café"), Result(UP, 200, None))  # it says its charset in the page itself
+
+    def test_a_page_that_wants_cookies(self):
+        self.assertEqual([self.check("cookie") for _ in range(2)], [Result(UP, 200, None)] * 2)
 
     def test_redirects(self):
         self.assertEqual(self.check("308", "Horario"), Result(UP, 200, None))
@@ -263,6 +276,18 @@ class MonitorTest(World):
         self.online = True
         self.run_for(5)
         self.assertEqual(len(self.sent), 2)
+
+    def test_without_a_connection_the_ones_on_this_server_still_answer(self):
+        self.status["Client B"], self.online = None, False
+        with self.assertLogs("uptime", "WARNING") as logs:
+            self.run_for(10)
+        self.assertIn("Client B: no answer", logs.output[0])
+        self.assertEqual((self.sent, self.saved()["days"]), ([], {"2027-01-11": [2, 0]}))
+        self.assertNotIn(B.url, State(self.path).get("uptime"))
+        self.online = True
+        self.run_for(5)
+        self.assertEqual(self.sent, ["⛔ Client B is not responding (timed out)\nhttps://shop.example.org"])
+        self.assertEqual(self.saved(B)["days"], {"2027-01-11": [1, 1]})
 
     def test_stopping_does_not_wait(self):
         self.status["Client A"], self.stopping = 503, True

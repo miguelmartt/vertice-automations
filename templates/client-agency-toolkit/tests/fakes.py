@@ -2,17 +2,18 @@
 
 import socket
 import threading
+import time
 
 
 class SmtpServer:
     """Keeps the emails it gets in .received: (sender, [recipients], text).
 
     answers changes what it says to a command, by its beginning: {"RCPT TO:<bad@": "550 No such user"}. The answer
-    None is hanging up without a word. "." is the answer to the text of an email.
+    None is hanging up without a word. "." is the answer to the text of an email, which takes `slow` seconds.
     """
 
-    def __init__(self, answers=None):
-        self.answers = answers or {}
+    def __init__(self, answers=None, slow=0):
+        self.answers, self.slow = answers or {}, slow
         self.received, self.commands = [], []
         self.socket = socket.create_server(("127.0.0.1", 0))
         self.port = self.socket.getsockname()[1]
@@ -63,6 +64,7 @@ class SmtpServer:
                     if line == b".\r\n":
                         break
                     text.append(line[1:] if line.startswith(b"..") else line)
+                time.sleep(self.slow)
                 answer = self._answer(".", "250 Taken")
                 if answer is None:
                     return

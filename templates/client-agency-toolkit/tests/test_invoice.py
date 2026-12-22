@@ -13,6 +13,8 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "app"))
 
+import billing  # noqa: E402
+import files  # noqa: E402
 import invoice  # noqa: E402
 import mailer  # noqa: E402
 from config import Config, ConfigError  # noqa: E402
@@ -65,8 +67,8 @@ class CommandTest(unittest.TestCase):
     def test_email_with_the_pdf(self):
         self.settings["INVOICE_COPY_TO"] = "me@example.com"
         self.run_invoice()
-        ((to, msg),) = self.emails()
-        self.assertEqual(to, ["client@example.com", "me@example.com"])
+        (to, msg), (copy_to, copy) = self.emails()
+        self.assertEqual((to, copy_to), (["client@example.com"], ["me@example.com"]))
         self.assertEqual(msg["To"], "client@example.com")
         self.assertEqual(msg["From"], "billing@example.com")
         self.assertEqual(msg["Subject"], "Invoice 2026-001")
@@ -75,6 +77,20 @@ class CommandTest(unittest.TestCase):
         self.assertEqual(attachment.get_filename(), "invoice-2026-001.pdf")
         self.assertEqual(attachment.get_content_type(), "application/pdf")
         self.assertTrue(attachment.get_content().startswith(PDF))
+        self.assertEqual((copy["To"], copy["Message-ID"]), (msg["To"], msg["Message-ID"]))
+        self.assertEqual(list(copy.iter_attachments())[0].get_content(), attachment.get_content())
+
+    def test_more_than_one_address(self):
+        self.change(client_email="Ana López <ana@example.com>, luis@example.com")
+        self.run_invoice()
+        ((to, msg),) = self.emails()
+        self.assertEqual(to, ["ana@example.com", "luis@example.com"])
+        self.assertEqual(msg["To"], "Ana López <ana@example.com>, luis@example.com")
+        self.change(client_email="Ana López", invoice_number="2026-002")
+        with self.assertRaises(InvoiceError) as raised:
+            self.run_invoice()
+        self.assertEqual(str(raised.exception), "client_email: 'Ana López' is not an email address")
+        self.assertIsNone(self.kept("2026-002"))
 
     def test_a_copy_is_kept(self):
         self.run_invoice()
@@ -115,7 +131,7 @@ class CommandTest(unittest.TestCase):
         with self.assertRaises(mailer.MailError) as raised:
             self.run_invoice()
         self.assertEqual(str(raised.exception), "client@example.com: 550 No such user")
-        self.assertIsNone(self.kept())
+        self.assertEqual((self.kept(), self.smtp.received), (None, []))
 
     def test_refused_by_the_copy_but_not_by_the_client(self):
         self.server(**{"rcpt TO:<me": "550 No such user"})
@@ -135,6 +151,52 @@ class CommandTest(unittest.TestCase):
         self.assertIn("may have reached client@example.com already", str(raised.exception))
         self.assertEqual(self.smtp.received, [])
 
+    def test_when_nobody_knows_and_the_number_is_the_next_one(self):
+        """Trying again does not make another invoice, with the next number, for the same work."""
+        self.change(invoice_number="{year}-{n:03}", date="")
+        self.server(**{".": None})
+        with self.assertRaises(mailer.MailError) as raised:
+            self.run_invoice()
+        year = datetime.now(self.settings.get_zone()).year
+        self.assertIn(f"the invoice {year}-001 may have reached client@example.com already", str(raised.exception))
+        self.assertIn(f"--again {year}-001", str(raised.exception))
+        self.server()
+        with self.assertRaises(InvoiceError) as raised:
+            self.run_invoice()
+        self.assertIn(f"--again {year}-001", str(raised.exception))
+        self.assertEqual(self.smtp.received, [])
+        self.change(notes="Another job")
+        self.run_invoice()
+        with self.assertLogs("invoice", "INFO"):
+            invoice.again(f"{year}-001", self.settings)
+        self.change(notes="")
+        self.run_invoice()
+        self.assertEqual([msg["Subject"][-3:] for _, msg in self.emails()], ["002", "001", "003"])
+
+    def test_the_service_and_the_command_at_the_same_time(self):
+        """The service was making this very invoice while the command looked whether there was one."""
+        self.json = os.path.join(self.folder, "client-a.json")
+        shutil.copy(RECURRING, self.json)
+        data, issued = billing.load(self.json), Issued(self.state)
+        billing.issue(data, self.settings, issued, date(2027, 2, 1), date(2027, 2, 1), "client-a 2027-02-01")
+        with self.assertRaises(billing.Already) as raised:
+            self.run_invoice(due=date(2027, 2, 1))
+        self.assertEqual(raised.exception.record["number"], "2027-001")
+        self.assertEqual(len(self.smtp.received), 1)
+
+    def test_a_design_in_a_private_folder(self):
+        """The command stops being root before it gets to the page, and then it could not open it."""
+        self.settings.folder = self.folder
+        own = os.path.join(self.folder, "invoice_template.html")
+        with open(own, "w", encoding="utf-8") as f:
+            f.write("My own design: $number")
+        with mock.patch.multiple(os, create=True, geteuid=lambda: 0, setgroups=mock.Mock(), setgid=mock.Mock(),
+                                 setuid=lambda user: os.remove(own)):
+            self.addCleanup(os.umask, os.umask(0o077))
+            files.step_down(self.folder, self.settings)
+        self.run_invoice()
+        self.assertEqual(Issued(self.state).pdf("2026-001"), PDF + b"My own design: 2026-001")
+
     def test_again(self):
         self.run_invoice()
         self.pdfs.reset_mock()
@@ -145,11 +207,21 @@ class CommandTest(unittest.TestCase):
         first, second, third = self.emails()
         self.assertEqual((first[0], second[0], third[0]), (["client@example.com"], ["client@example.com"],
                                                            ["other@example.com"]))
-        self.assertEqual(first[1]["Message-ID"], second[1]["Message-ID"])
+        # They have it, and they want it again: Gmail does not show another one with the same ID.
+        self.assertNotEqual(first[1]["Message-ID"], second[1]["Message-ID"])
         self.assertEqual([list(msg.iter_attachments())[0].get_content() for _, msg in (first, second)],
                          [Issued(self.state).pdf("2026-001")] * 2)
         with self.assertRaises(InvoiceError):
             invoice.again("2026-002", self.settings)
+
+    def test_again_when_nobody_knows_whether_it_arrived(self):
+        with mock.patch.object(billing, "SENT", SENDING):
+            self.run_invoice()
+        with self.assertLogs("invoice", "INFO"):
+            invoice.again("2026-001", self.settings)
+        first, second = self.emails()
+        self.assertEqual(first[1]["Message-ID"], second[1]["Message-ID"])
+        self.assertEqual(self.kept()["status"], SENT)
 
     def test_dry_run_writes_files_and_sends_nothing(self):
         self.run_invoice(dry_run=True)

@@ -75,8 +75,10 @@ class Setup:
         self.summary_day = report.weekday(day, "UPTIME_SUMMARY_DAY") if day and self.sites else None
         self.report_time = report.clock(cfg.get_str("REPORT_TIME", "09:00"), "REPORT_TIME")
         self.invoice_time = report.clock(cfg.get_str("INVOICE_TIME", "09:00"), "INVOICE_TIME")
-        if cfg.get_str("SMTP_HOST"):
+        if not mailer.missing_settings(cfg):
             mailer.security(cfg)
+            mailer.sender(cfg)
+            mailer.recipients(cfg, "INVOICE_COPY_TO")
 
         # [(name, settings, when)]. The one of the main settings has no name.
         self.reports = [] if self.missing["report"] else [("", cfg, self._report(cfg))]
@@ -95,6 +97,8 @@ class Setup:
         report.period(date.today(), settings.get_int("REPORT_DAYS", 7))
         report.language(settings)
         mailer.security(settings)
+        mailer.sender(settings)
+        mailer.recipients(settings, "REPORT_TO")
         watched = [site.label.lower() for site in self.sites]
         for label in settings.get_list("REPORT_UPTIME"):
             if label.lower() not in watched:
@@ -140,6 +144,7 @@ def build(cfg, store, tg=None, wait=time.sleep):
             say(texts["job_recovered"].format(job=s.job(name)))
 
     jobs = scheduler.Scheduler(s.tz, on_failure, on_recovery, store)
+    tell = say if s.telegram else lambda text: log.warning("%s", text)
 
     if s.missing["uptime"]:
         log.info("Uptime monitor: off (set %s)", ", ".join(s.missing["uptime"]))
@@ -157,11 +162,17 @@ def build(cfg, store, tg=None, wait=time.sleep):
     if s.missing["report"]:
         log.info("Weekly report: off (set %s)", ", ".join(s.missing["report"]))
     for name, settings, when in s.reports:
+        job = "report" + (name and ":" + name)
+
+        def maybe(to, job=job, name=name):
+            command = files.command("report.py", *(["--client", name] if name else []))
+            tell(texts["report_maybe"].format(job=s.job(job), to=to, command=command))
+
         # The report is about the days before its time, even if it could only be sent later.
-        jobs.add("report" + (name and ":" + name), when, lambda name=name, settings=settings, when=when:
-                 report.send_scheduled(settings, name, when.last(s.now()), store))
+        jobs.add(job, when, lambda name=name, settings=settings, when=when, maybe=maybe:
+                 report.send_scheduled(settings, name, when.last(s.now()), store, maybe))
         log.info("Weekly report%s: on (%s, %s, to %s)", name and f" of {name}", report.provider(settings), shown(when),
-                 ", ".join(settings.get_list("REPORT_TO")))
+                 mailer.listed(mailer.recipients(settings, "REPORT_TO")))
 
     waiting = recurring.in_folder(cfg)
     if s.missing["invoices"]:
@@ -169,8 +180,7 @@ def build(cfg, store, tg=None, wait=time.sleep):
         if waiting:
             log.warning("%d recurring invoice(s) will not go out until invoices are on", len(waiting))
     else:
-        tell = say if s.telegram else lambda text: log.warning("%s", text)
-        invoices = recurring.Recurring(cfg, store, Issued(files.state_dir()), tell, lambda: s.now().date())
+        invoices = recurring.Recurring(cfg, store, Issued(files.state_dir()), tell, s.now)
         jobs.add("recurring", scheduler.daily_at(*s.invoice_time), invoices.run)
         log.info("Invoices (invoice.py): ready, and %d recurring one(s), every day at %02d:%02d", len(waiting),
                  *s.invoice_time)
@@ -254,7 +264,7 @@ def check_report(s, settings, when):
     start, end = report.period(now.date(), settings.get_int("REPORT_DAYS", 7))
     visitors = report.fetch(settings, start, end, now.tzinfo)["visitors"]
     source = report.PROVIDERS[report.provider(settings)]
-    return (f"{shown(when)}, to {', '.join(settings.get_list('REPORT_TO'))}; "
+    return (f"{shown(when)}, to {mailer.listed(mailer.recipients(settings, 'REPORT_TO'))}; "
             f"{source} says {visitors:.0f} visitor(s) from {start} to {end}")
 
 
@@ -272,7 +282,7 @@ def check_recurring(s, issued, path):
     texts = billing.language(s.cfg, data)
     ready = billing.prepare(data, texts, issued, day)
     billing.render(ready, texts, files.template(s.cfg, "invoice_template.html"))
-    to = billing.text(ready, "client_email", required=True)
+    to = mailer.listed(billing.recipients(billing.text(ready, "client_email", required=True)))
     if s.missing["invoices"]:
         raise RuntimeError("it will not go out: set " + ", ".join(s.missing["invoices"]))
     return f"{day}, {billing.total(ready, texts)} to {to}"
