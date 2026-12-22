@@ -9,9 +9,11 @@ from datetime import date, timedelta
 
 from undo import Undo
 
-CURRENCIES = {"€": "€", "eur": "€", "euro": "€", "euros": "€", "$": "$", "usd": "$", "£": "£", "gbp": "£"}
+CURRENCIES = {"€": "€", "eur": "€", "euro": "€", "euros": "€", "£": "£", "gbp": "£",
+              **dict.fromkeys(("$", "us$", "usd", "dollar", "dollars", "dólar", "dólares", "dolar", "dolares"), "$")}
 MARKS = "[.,'’´`]"  # what separates decimals or thousands: 1'50 is as good as 1,50
 CENTS = re.compile(r"(?<=\d)([€$£])(\d\d)(?!\w)")  # 1€50
+ONLY_CENTS = re.compile(r"(?<![\w.,])(\d\d?)\s*(?:c[ée]ntimos?|cts?|cents?)(?!\w)", re.I)  # 50 cents
 MONTHS = {"ene": 1, "jan": 1, "feb": 2, "mar": 3, "abr": 4, "apr": 4, "may": 5, "jun": 6, "jul": 7, "ago": 8,
           "aug": 8, "sep": 9, "set": 9, "oct": 10, "nov": 11, "dic": 12, "dec": 12}
 LAST_MONTH = ("last", "previous", "anterior", "pasado")
@@ -48,13 +50,17 @@ def currency_names(own):
 
 def find_amount(text, currency):
     """(amount, currency, the rest of the text) of the amount in a text: the first number with a currency next to
-    it or, if there is none, the first number, in the given currency. None if there are no numbers."""
+    it or, if there is none, the first number, in the given currency. None if there are no numbers, or if it
+    can't be told which one it is."""
     names = currency_names(currency)
     any_name = "|".join(re.escape(name) for name in sorted(names, key=len, reverse=True))
-    # A number stuck to a letter is not one: 2x1, 3kg, A12. After a symbol there can be one: 12€taxi.
-    pattern = re.compile(rf"(?<![\w.,])(?:({any_name})\s*)?(\d+(?:{MARKS}\d+)*)"
+    # Not an amount: a number stuck to a letter (2x1, 1,5L, A12), a percentage, a time (21:30), a date (2/12) and
+    # what a kilo or a litre costs (1,459€/l). After a symbol there can be a letter: 12€taxi.
+    pattern = re.compile(rf"(?<![\w.,])(?<!\d[:/])(?:({any_name})\s*)?(\d+(?:{MARKS}\d+)*)"
+                         rf"(?!{MARKS}\d|[:/]\d|\s*%|\s*(?:{any_name})\s*/\s*(?:kg|l|kilo|litro|litre|liter)\b)"
                          rf"(?:\s*({any_name})(?:(?<!\w)|(?!\w))|(?!\w))", re.I)
     text, found = CENTS.sub(r",\2\1", text), []
+    text = ONLY_CENTS.sub(lambda m: f"0.{int(m[1]):02d}{currency}", text)
     for match in pattern.finditer(text):
         before, digits, after = match.groups()
         amount = number(digits)
@@ -63,7 +69,12 @@ def find_amount(text, currency):
     if not found:
         return None
     match, amount, its_currency = next((f for f in found if f[2]), found[0])
-    return amount, its_currency or currency, text[:match.start()] + " " + text[match.end():]
+    before, after = text[:match.start()], text[match.end():]
+    # In "1 200 €", 200 would be wrong, and in "iPhone 15 900€" so would 15900.
+    if its_currency and (match[3] and re.match(r"\d{3}(?!\d)", match[2]) and re.search(r"(?<![\w.,:/-])\d{1,3}\s$", before)
+                         or match[1] and re.fullmatch(r"\d{1,3}", match[2]) and re.match(r"\s\d{3}(?!\d)", after)):
+        return None
+    return amount, its_currency or currency, before + " " + after
 
 
 def parse(text, day, currency, uncategorized):

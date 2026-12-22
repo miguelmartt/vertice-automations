@@ -53,11 +53,12 @@ scheduler thread                          bot thread: Telegram long polling
   anything else is read as an expense. `12 https://example.com` is therefore a link, not an expense.
   A message without an amount gets a hint.
 - **Expenses.** `12 lunch`, `12€ lunch`, `lunch 12,50`, `$12 taxi`, `15 usd taxi`. The amount is the
-  number with a currency next to it (`€`, `eur`, `euros`, `$`, `usd`, `£`, `gbp` or your
+  number with a currency next to it (`€`, `eur`, `euros`, `$`, `usd`, `dollars`, `£`, `gbp` or your
   `EXPENSE_CURRENCY`), so `2 coffees 3€` is 3 €; without any, it is the first number, in
   `EXPENSE_CURRENCY`. `1.200` and `1,200` are one thousand two hundred, `1.234,56` and `1,234.56` are the
-  same amount, and `1'50` and `1€50` are one fifty. The rest of the text is the note, and its first word, in
-  lowercase, the category. The date is today's in your time zone.
+  same amount, `1'50` and `1€50` are one fifty, and `50 cents` is 0.50. `1.5L`, `21%`, `21:30` and `2/12` are
+  not amounts, and with `1 200 €`, which could be 200, it asks you to write it again. The rest of the text is
+  the note, and its first word, in lowercase, the category. The date is today's in your time zone.
 - **`/month`** adds up a month by category, each currency on its own: this month, `/month 11`,
   `/month november`, `/month 2025-11` or `/month last`. Rows you type in the sheet yourself count too,
   with real dates and with amounts like `12,50 €` (a negative one is a refund); if there is an amount it

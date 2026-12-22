@@ -51,7 +51,8 @@ TEXTS = {
         "no_title": "(no title)",
 
         "expense_saved": "💸 Logged: {what}",
-        "expense_unreadable": "I couldn't read the amount. Write something like: 12 lunch",
+        "expense_unreadable": "I couldn't read the amount. Write something like «12 lunch», with no spaces inside the "
+                              "number.",
         "link_hint": "Or send me a link and I'll save it with a summary.",
         "uncategorized": "(uncategorized)",
         "other_category": "(other)",
@@ -124,7 +125,8 @@ TEXTS = {
         "no_title": "(sin título)",
 
         "expense_saved": "💸 Registrado: {what}",
-        "expense_unreadable": "No he podido leer el importe. Escribe algo como: 12 comida",
+        "expense_unreadable": "No he podido leer el importe. Escribe algo como «12 comida», sin espacios dentro del "
+                              "número.",
         "link_hint": "O mándame un enlace y te lo guardo con un resumen.",
         "uncategorized": "(sin categoría)",
         "other_category": "(otros)",
