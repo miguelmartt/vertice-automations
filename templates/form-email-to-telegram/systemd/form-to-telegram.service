@@ -9,6 +9,8 @@ Group=form-to-telegram
 ExecStart=/usr/bin/python3 -s /opt/form-to-telegram/app/form_to_telegram.py /etc/form-to-telegram/form-to-telegram.env
 Restart=always
 RestartSec=10
+# 78: a wrong setting. Trying again would not fix it; the log says which one.
+RestartPreventExitStatus=78
 UMask=0077
 # A heavy email can't take the server down with it.
 MemoryMax=256M
