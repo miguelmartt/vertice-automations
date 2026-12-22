@@ -354,6 +354,29 @@ class SchedulerTest(unittest.TestCase):
                     self.restart(path, runs, when=when).loop(clock)
                 self.assertEqual(runs, expected)
 
+    def test_a_day_is_not_repeated_after_starting_with_a_wrong_clock(self):
+        """As in a machine without a clock of its own, which has the time of before until the network gives it."""
+        class Wrong(Clock):
+            def __init__(self, start, by, after, **length):
+                super().__init__(start, **length)
+                self.by, self.right = by.total_seconds(), self.now + after.total_seconds()
+
+            def time(self):
+                return self.now + (self.by if self.now < self.right else 0)
+
+        tuesday, minutes = datetime(2026, 10, 27, tzinfo=TZ), timedelta(minutes=2)
+        for before, boot, by in ((8, 9.75, timedelta(minutes=-88)), (8, 9.75, timedelta(days=-300)),  # it was done at 9
+                                 (6, 7.3, timedelta(hours=2))):  # it is done at 9 by that clock, which are 7
+            with self.subTest(by=by):
+                path, runs = os.path.join(tempfile.mkdtemp(), "state.json"), []
+                self.play(self.restart(path, []), tuesday - timedelta(days=1), hours=20)
+                self.play(self.restart(path, runs), tuesday + timedelta(hours=before), minutes=70)
+                clock = Wrong(tuesday + timedelta(hours=boot), by, minutes, minutes=30)
+                with mock.patch("scheduler.time.time", clock.time):
+                    self.restart(path, runs).loop(clock)
+                self.play(self.restart(path, runs), tuesday + timedelta(hours=boot + 0.5), days=1, hours=2)
+                self.assertEqual(runs, ["Tue 09:00" if by.days < 0 else "Tue 09:18", "Wed 09:00"])
+
     def test_a_clock_that_is_set_back_a_little_before_a_retry(self):
         runs, start = [], datetime(2026, 10, 27, 9, 0, tzinfo=TZ) - timedelta(seconds=10)
         s = scheduler.Scheduler(TZ)
