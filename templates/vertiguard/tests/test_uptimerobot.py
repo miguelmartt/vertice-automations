@@ -4,10 +4,12 @@ import threading
 import unittest
 import urllib.error
 import urllib.request
+from unittest import mock
 
 import messages
 import uptimerobot
-from tests.fakes import FakeTelegram
+from telegram import TelegramError
+from tests.fakes import NOW, FakeTelegram
 
 TOKEN = "s3cret-webhook-token-0123456789"
 PATH = "/webhook/uptimerobot"
@@ -18,12 +20,36 @@ class AlertTextTest(unittest.TestCase):
         messages.set_language("en")
 
     def test_down(self):
-        text = uptimerobot.alert({"alertType": "1", "monitorFriendlyName": "<my_site>", "monitorURL": "https://example.com"})
+        text = uptimerobot.alert({"alertType": "1", "monitorFriendlyName": "<my_site>", "monitorURL": "https://example.com",
+                                  "alertDuration": "*alertDuration*", "alertDateTime": str(int(NOW.timestamp()) - 60)}, NOW)
         self.assertIn("DOWN", text)
         self.assertIn("Monitor: <b>&lt;my_site&gt;</b>", text)
+        self.assertIn("🕒 today at 08:59", text)
+        self.assertNotIn("alertDuration", text)
 
     def test_up(self):
-        self.assertIn("UP again", uptimerobot.alert({"alertTypeFriendlyName": "Up"}))
+        self.assertIn("UP again", uptimerobot.alert({"alertTypeFriendlyName": "Up"}, NOW))
+        text = uptimerobot.alert({"alertType": 2, "alertDuration": 754, "datetime": "yesterday"}, NOW)
+        self.assertIn("• It was down for 12 min", text)
+        self.assertIn("🕒 yesterday", text)
+        self.assertNotIn("It was down for", uptimerobot.alert({"alertType": 2, "alertDuration": "?"}, NOW))
+
+    def test_about_to_expire_is_not_a_recovery(self):
+        text = uptimerobot.alert({"alertType": "3", "monitorFriendlyName": "Site", "sslExpiryDaysLeft": "7",
+                                  "sslExpiryDate": "1793000000", "domainExpireDate": "*domainExpireDate*"}, NOW)
+        self.assertIn("🔶 <b>External monitor: about to expire</b>", text)
+        self.assertIn("• Certificate: 7 days left", text)
+        self.assertNotIn("Domain", text)
+        text = uptimerobot.alert({"alertTypeFriendlyName": "SSL expiry", "sslExpiryDate": str(int(NOW.timestamp()) + 86400 * 7),
+                                  "domainExpireDate": "2027-01-05"}, NOW)
+        self.assertIn("• Certificate: expires on Nov 6 at 09:00", text)
+        self.assertIn("• Domain: expires on 2027-01-05", text)
+
+    def test_anything_else_is_told_as_it_is(self):
+        self.assertIn("External monitor: Paused", uptimerobot.alert({"alertTypeFriendlyName": "Paused"}, NOW))
+        self.assertIn("External monitor: 99", uptimerobot.alert({"alertType": "99"}, NOW))
+        self.assertIn("External monitor: ?", uptimerobot.alert({}, NOW))
+        self.assertLess(len(uptimerobot.alert({"alertType": 1, "alertDetails": "x" * 60000}, NOW)), 1000)
 
 
 class FieldsTest(unittest.TestCase):
@@ -42,7 +68,7 @@ class WebhookServerTest(unittest.TestCase):
     def setUp(self):
         messages.set_language("en")
         self.tg = FakeTelegram()
-        self.server = uptimerobot.server(self.tg, 42, 0, PATH, TOKEN)
+        self.server = uptimerobot.server(self.tg, 42, 0, PATH, TOKEN, lambda: NOW)
         self.port = self.server.server_address[1]
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
@@ -55,6 +81,7 @@ class WebhookServerTest(unittest.TestCase):
                                      headers={"Content-Type": "application/json", **(headers or {})})
         try:
             with urllib.request.urlopen(req, timeout=5) as r:
+                self.server.outbox.waiting.join()  # the alerts leave from a thread of their own
                 return r.status
         except urllib.error.HTTPError as e:
             e.close()
@@ -108,7 +135,7 @@ class WebhookServerTest(unittest.TestCase):
         self.assertEqual(self.tg.sent, [])
 
     def test_the_server_cuts_a_flood(self):
-        server = uptimerobot.server(self.tg, 42, 0, PATH + "2", TOKEN, per_minute=2)
+        server = uptimerobot.server(self.tg, 42, 0, PATH + "2", TOKEN, lambda: NOW, per_minute=2)
         port = server.server_address[1]
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
@@ -117,15 +144,55 @@ class WebhookServerTest(unittest.TestCase):
             req = urllib.request.Request(f"http://127.0.0.1:{port}{PATH}2?token={TOKEN}", data=b"{}")
             with urllib.request.urlopen(req, timeout=5) as r:
                 self.assertEqual(r.status, 200)
+        server.outbox.waiting.join()
         self.assertEqual(len(self.tg.sent), 2)
         with self.assertLogs("uptimerobot", level="WARNING"):
             server.flood.flush()  # what its timer does when the minute is over
+            server.outbox.waiting.join()
         self.assertEqual(len(self.tg.sent), 3)
         self.assertIn("3 more alerts in a minute were not forwarded (limit: 2 a minute)", self.tg.texts[2])
 
     def test_short_token_is_refused(self):
         with self.assertRaises(ValueError):
-            uptimerobot.server(self.tg, 42, 0, PATH, "short")
+            uptimerobot.server(self.tg, 42, 0, PATH, "short", lambda: NOW)
+
+
+class OutboxTest(unittest.TestCase):
+    """UptimeRobot does not deliver an alert twice, so none can be lost here."""
+
+    def test_an_alert_waits_until_telegram_takes_it_and_the_next_ones_wait_behind(self):
+        sent, answers = [], [TelegramError("timed out"), TelegramError("timed out"), None, None]
+
+        def send(text):
+            problem = answers.pop(0)
+            if problem:
+                raise problem
+            sent.append(text)
+
+        with mock.patch("time.sleep") as sleep, self.assertLogs("uptimerobot", level="INFO"):
+            outbox = uptimerobot.Outbox(send, waits=(30, 120, 600))
+            outbox.add("down")
+            outbox.add("up")
+            outbox.waiting.join()
+        self.assertEqual(sent, ["down", "up"])
+        self.assertEqual([c.args for c in sleep.call_args_list], [(30,), (120,)])
+
+    def test_gives_up_in_the_end_and_goes_on_with_the_next_one(self):
+        sent, tries = [], []
+
+        def send(text):
+            tries.append(text)
+            if text == "bad":
+                raise TelegramError("HTTP 400")
+            sent.append(text)
+
+        with mock.patch("time.sleep"), self.assertLogs("uptimerobot", level="ERROR") as logs:
+            outbox = uptimerobot.Outbox(send, waits=(1, 1))
+            outbox.add("bad")
+            outbox.add("good")
+            outbox.waiting.join()
+        self.assertEqual((tries, sent), (["bad"] * 3 + ["good"], ["good"]))
+        self.assertIn("after 3 tries: HTTP 400", logs.output[0])
 
 
 class FloodTest(unittest.TestCase):

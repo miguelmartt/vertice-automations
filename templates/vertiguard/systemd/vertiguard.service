@@ -9,6 +9,8 @@ Group=vertiguard
 ExecStart=/usr/bin/python3 -s /opt/vertiguard/app/vertiguard.py /etc/vertiguard/vertiguard.env
 Restart=always
 RestartSec=10
+# 78: a setting is wrong. Starting again would not fix it; the log says which one.
+RestartPreventExitStatus=78
 StateDirectory=vertiguard
 StateDirectoryMode=0700
 UMask=0077

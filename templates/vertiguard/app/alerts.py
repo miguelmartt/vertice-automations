@@ -2,8 +2,19 @@
 
 Services (every 5 min), disk/RAM (every hour), certificates and backups (daily) only alert when the
 state changes, both ways, and what was last reported is kept on disk so a restart does not repeat
-alerts. The daily report goes out every day at REPORT_HOUR with everything in one message.
+alerts. It also tells when the server itself has restarted. The daily report goes out every day at
+REPORT_HOUR with everything in one message.
 """
+
+import http.client
+import logging
+import os
+import pathlib
+import time
+import urllib.error
+import urllib.request
+from contextlib import suppress
+from datetime import datetime
 
 import fmt
 import panels
@@ -12,21 +23,28 @@ from messages import t
 from probes import ProbeError
 from scheduler import daily_at, every
 
+log = logging.getLogger("alerts")
+
+BOOT_ID = "/proc/sys/kernel/random/boot_id"  # a new one every time the server starts
+UPTIME = "/proc/uptime"
+MARGIN = 3  # points below its limit that a disk or the RAM has to go to be fine again: 80, 79, 80… is one alert
+
 
 class Alerts:
-    def __init__(self, telegram, chat_id, state, snapshot, context, resource_pct=80, ssl_days=15, buttons=True):
+    def __init__(self, telegram, chat_id, state, snapshot, context, buttons=True, alive=None, heartbeat=""):
         self.tg = telegram
         self.chat_id = chat_id
         self.state = state
         self.snapshot = snapshot
-        self.context = context  # callable → panels.Context with the current time
-        self.resource_pct = resource_pct
-        self.ssl_days = ssl_days
+        self.context = context  # callable → panels.Context with the current time and the limits
         self.buttons = buttons
+        self.alive = alive  # a file touched every minute: after a restart, it says how long the server was off
+        self.heartbeat = heartbeat
 
     def jobs(self, report_hour=9, backup_hour=6):
         """(name, when, job) for the scheduler. The name doubles as the job_<name> message key."""
         jobs = [
+            ("boot", every(60), self.boot),
             ("services", every(5 * 60), self.services),
             ("resources", every(60 * 60), self.resources),
             ("backups", daily_at(backup_hour), self.backups),
@@ -34,6 +52,8 @@ class Alerts:
         ]
         if report_hour is not None:
             jobs.append(("report", daily_at(report_hour), self.report))
+        if self.heartbeat:
+            jobs.append(("heartbeat", every(5 * 60), self.beat))
         return jobs
 
     def read(self, name):
@@ -48,57 +68,72 @@ class Alerts:
         footer = t("alert_footer", time=fmt.clock(ctx.now), command=t("cmd_" + command))
         self.tg.send(self.chat_id, "\n".join(lines + ["", f"<i>{footer}</i>"]), html=True)
 
-    def report_changes(self, key, bad, recovered_line, titles, command):
-        """bad: {id: line}. Sends what started failing or recovered since the last alert."""
-        before = self.state.get(key, [])
+    def known(self, key):
+        """{id: since when, or None} of what was failing in the last alert. Until 1.0.0 it was a list of ids."""
+        found = self.state.get(key) or {}
+        return found if isinstance(found, dict) else dict.fromkeys(found)
+
+    def report_changes(self, key, watched, bad, recovered_line, titles, command):
+        """bad: {id: line} of what is failing, out of the ids that were looked at (watched). Sends what
+        started failing or recovered since the last alert. recovered_line(id, since) writes the second kind."""
+        before = self.known(key)
         new = [k for k in bad if k not in before]
-        back = [k for k in before if k not in bad]
-        if not (new or back):
-            return
-        server = esc(self.context().server)
-        lines = []
-        if new:
-            lines += [t(titles[0], server=server)] + [f"• {bad[k]}" for k in new]
-        if back:
-            lines += ([""] if lines else []) + [t(titles[1], server=server)] + [f"• {recovered_line(k)}" for k in back]
-        self.send(lines, command)
-        self.state.set(key, list(bad))
+        # What is no longer in the settings is not back, it is just not watched any more.
+        back = [k for k in before if k not in bad and k in watched]
+        if new or back:
+            server = esc(self.context().server)
+            lines = []
+            if new:
+                lines += [t(titles[0], server=server)] + [f"• {bad[k]}" for k in new]
+            if back:
+                lines += ([""] if lines else []) + [t(titles[1], server=server)]
+                lines += [f"• {recovered_line(k, before[k])}" for k in back]
+            self.send(lines, command)
+        if set(bad) != set(before):
+            now = int(time.time())
+            self.state.set(key, {k: before[k] if k in before else now for k in bad})
 
     def services(self):
-        s = self.read("services")
+        checks = self.read("services")["checks"]
         down = {}
-        for name, state in s["checks"].items():
-            if str(state).startswith("OK"):
-                continue
-            if "://" in name:
-                code = str(state)[5:-1] if str(state).startswith("FAIL(") else ""
-                reason = t("site_code", code=esc(code)) if code and code != "000" else t("site_no_answer")
-                down[name] = t("alert_site_down", name=esc(fmt.host(name)), reason=reason)
-            else:
-                down[name] = t("alert_unit_down", name=esc(name))
-        self.report_changes("services_down", down, lambda k: t("alert_item_up", name=esc(fmt.host(k))),
-                            ("alert_down_title", "alert_up_title"), "services")
+        for name, state in checks.items():
+            wrong = panels.problem(name, state)
+            if wrong:
+                kind = "site" if "://" in name else "container" if name.startswith(panels.CONTAINER) else "unit"
+                down[name] = t(f"alert_{kind}_down", name=esc(panels.label(name)), reason=wrong)
+
+        def recovered(name, since):
+            if since is None:
+                return t("alert_item_up", name=esc(panels.label(name)))
+            return t("alert_item_up_after", name=esc(panels.label(name)), d=fmt.duration(time.time() - since))
+
+        self.report_changes("services_down", checks, down, recovered, ("alert_down_title", "alert_up_title"), "services")
 
     def resources(self):
-        system = self.read("system")
+        system, limit = self.read("system"), self.context().resource_pct
         values = {"ram": (t("lbl_ram"), panels.ram_pct(system))}
         for disk in system.get("disks") or []:
             values["disk:" + disk["mount"]] = (f"{t('lbl_disk')} {disk['mount']}", disk["pct"])
-        high = {k: t("alert_res_item", label=esc(label), pct=round(pct), limit=self.resource_pct)
-                for k, (label, pct) in values.items() if pct >= self.resource_pct}
+            values["inodes:" + disk["mount"]] = (f"{t('lbl_inodes')} {disk['mount']}", disk.get("inodes_pct", 0))
+        before = self.known("resources_high")
+        high = {k: t("alert_res_item", label=esc(label), pct=round(pct), limit=limit)
+                for k, (label, pct) in values.items() if pct >= (limit - MARGIN if k in before else limit)}
 
-        def recovered(k):
-            label, pct = values.get(k, (k, 0))
+        def recovered(k, since):
+            label, pct = values[k]
             return t("alert_res_ok_item", label=esc(label), pct=round(pct))
 
-        self.report_changes("resources_high", high, recovered, ("alert_res_title", "alert_res_ok_title"), "resources")
+        self.report_changes("resources_high", values, high, recovered, ("alert_res_title", "alert_res_ok_title"),
+                            "resources")
 
     def ssl(self):
-        ssl = self.read("ssl")
-        days = {c["name"]: c["days"] for c in ssl["certs"]}
-        expiring = {n: t("alert_ssl_item", name=esc(n), days=d) for n, d in days.items() if d < self.ssl_days}
-        self.report_changes("ssl_expiring", expiring, lambda n: t("alert_ssl_item", name=esc(n), days=days.get(n, "?")),
-                            ("alert_ssl_title", "alert_ssl_ok_title"), "ssl")
+        certs, ctx = {c["name"]: c for c in self.read("ssl")["certs"]}, self.context()
+        bad = {n: panels.ssl_issue(c, "alert_ssl_item") for n, c in certs.items() if panels.ssl_state(c, ctx) == "bad"}
+        # More than a reminder: it does not work, or it has been renewed and nobody is using the new one.
+        broken = any(certs[n]["days"] < 0 or certs[n].get("not_reloaded") for n in bad)
+        self.report_changes("ssl_expiring", certs, bad,
+                            lambda n, since: t("alert_ssl_item", name=esc(n), days=certs[n]["days"]),
+                            ("alert_ssl_bad_title" if broken else "alert_ssl_title", "alert_ssl_ok_title"), "ssl")
 
     def backups(self):
         b = self.read("backups")
@@ -106,18 +141,60 @@ class Alerts:
             return
         ctx = self.context()
         summary = panels.backups_summary(b, ctx)
-        missing = not summary["today"]
-        if missing == self.state.get("backup_missing", False):
+        trouble = summary["trouble"]
+        # backup_missing (yes or no) is what 1.0.0 saved.
+        if trouble == self.state.get("backup_trouble", "missing" if self.state.get("backup_missing") else None):
             return
-        server = esc(ctx.server)
-        if missing:
-            last = t("alert_bk_missing", when=fmt.day(summary["newest"][0], ctx.now)) if summary["newest"] else t("bk_none")
-            lines = [t("alert_bk_missing_title", server=server), last]
+        title = t(f"alert_bk_{trouble or 'ok'}_title", server=esc(ctx.server))
+        if trouble == "missing":
+            last = summary["newest"]
+            lines = [title, t("alert_bk_missing", when=fmt.day(last[0], ctx.now)) if last else t("bk_none")]
+        elif trouble == "small":
+            lines = [title, t("alert_bk_small", **panels.sizes(summary))]
+        elif trouble:
+            lines = [title]
         else:
             when, newest = summary["newest"]
-            lines = [t("alert_bk_ok_title", server=server), t("alert_bk_ok", time=fmt.clock(when), size=fmt.size(newest["Size"]))]
+            lines = [title, t("alert_bk_ok", time=fmt.clock(when), size=fmt.size(newest["Size"]))]
         self.send(lines, "backups")
-        self.state.set("backup_missing", missing)
+        self.state.set("backup_trouble", trouble)
+
+    def boot(self):
+        """Tells that the server has restarted: a crash, an update or the provider can do it, and it goes unnoticed."""
+        boot_id = first_line(BOOT_ID)
+        if not boot_id:
+            return
+        before = self.state.get("boot_id")
+        if before and before != boot_id:
+            ctx = self.context()
+            started = ctx.now.timestamp() - float(first_line(UPTIME).split()[0])
+            lines = [t("alert_boot_title", server=esc(ctx.server)),
+                     t("alert_boot", when=fmt.day(datetime.fromtimestamp(started, ctx.tz), ctx.now))]
+            with suppress(OSError, TypeError):  # TypeError: there is no such file (alive is None)
+                off = started - os.stat(self.alive).st_mtime
+                if off > 0:
+                    lines.append(t("alert_boot_off", d=fmt.duration(max(off, 60))))
+            self.send(lines, "report")
+        if before != boot_id:
+            self.state.set("boot_id", boot_id)
+        if self.alive:
+            with suppress(OSError):
+                pathlib.Path(self.alive).touch()
+
+    def beat(self):
+        """Requests HEARTBEAT_URL. When the requests stop, whoever expects them tells you what VertiGuard
+        can't: that the server is off. A problem is only logged; the address is a secret, so never whole."""
+        request = urllib.request.Request(self.heartbeat, headers={"User-Agent": "VertiGuard"})
+        try:
+            with urllib.request.urlopen(request, timeout=10):
+                pass
+        except urllib.error.HTTPError as e:
+            log.warning("HEARTBEAT_URL answers HTTP %d", e.code)
+            e.close()
+        except OSError as e:
+            log.warning("HEARTBEAT_URL does not answer: %s", getattr(e, "reason", e))
+        except http.client.HTTPException as e:
+            log.warning("HEARTBEAT_URL does not answer: %s", type(e).__name__)
 
     def report(self):
         text = panels.full(self.snapshot.read(), self.context())
@@ -126,3 +203,12 @@ class Alerts:
             extra["reply_markup"] = {"inline_keyboard": [[{"text": t("btn_refresh"), "callback_data": "r:report"},
                                                           {"text": t("btn_menu"), "callback_data": "m"}]]}
         self.tg.send(self.chat_id, text, html=True, **extra)
+
+
+def first_line(path):
+    """"" if there is no such file: this is not Linux."""
+    try:
+        with open(path, encoding="ascii") as f:
+            return f.readline().strip()
+    except OSError:
+        return ""

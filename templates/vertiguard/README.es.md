@@ -17,11 +17,16 @@ cuantos scripts de root a los que llama mediante una regla de `sudo` muy acotada
 
 | Comprobación | Cuándo |
 |---|---|
-| Servicios (unidades de systemd) y webs (HTTP 2xx/3xx) | cada 5 min |
-| Disco(s) y RAM por encima de un umbral (80 % por defecto) | cada hora |
-| Certificados de Let's Encrypt a punto de caducar (15 días por defecto) | cada día |
-| La copia de hoy en un remoto de rclone | cada día, 06:00 |
+| Servicios (unidades de systemd), contenedores de Docker y webs (HTTP 2xx/3xx), con el motivo: DNS, conexión rechazada, no responde a tiempo, certificado, código HTTP | cada 5 min |
+| Disco(s), sus inodos y RAM por encima de un umbral (80 % por defecto) | cada hora |
+| Certificados a punto de caducar (15 días por defecto), caducados, o renovados que el servidor web no ha recargado | cada día |
+| La copia de hoy en un remoto de rclone: falta, está vacía u ocupa menos de la mitad de lo normal | cada día, 06:00 |
+| El servidor se ha reiniciado, y cuánto ha estado parado | un minuto después de volver |
 | Una comprobación que no puede ejecutarse (falla un script, se agota el tiempo…) | al empezar a fallar y al volver a funcionar |
+
+Lo que falla se mira otra vez unos segundos después antes de avisar, así que un servicio que solo se está
+reiniciando no da la alarma. Una comprobación diaria o un parte que falla, o cuya hora pasó con el
+servidor apagado, no se pierde: se intenta de nuevo más tarde.
 
 **Parte diario** (a las 09:00 por defecto), un solo mensaje con:
 
@@ -42,10 +47,10 @@ Lleva los botones 🔄 *Actualizar* y 📋 *Menú*.
 | `/parte` | el parte completo, ahora |
 | `/servicios` | cada servicio y web, con tiempos de respuesta |
 | `/recursos` | CPU, RAM, swap, cada disco, carga, tiempo encendido, sistema y los procesos que más memoria usan |
-| `/seguridad` | fail2ban (ahora, 24 h y total), accesos SSH e intentos fallidos, últimos accesos e IPs bloqueadas |
+| `/seguridad` | fail2ban (ahora, 24 h y total, y cada jail si vigilas varias), accesos SSH e intentos fallidos, últimos accesos e IPs bloqueadas |
 | `/copias` | la copia de hoy y las últimas, con tamaño y fecha |
 | `/ssl` | cada certificado, días que le quedan y fecha de caducidad |
-| `/docker` | contenedores, estado, CPU y memoria |
+| `/docker` | contenedores, estado (y salud), CPU y memoria |
 | `/actualizaciones` | paquetes pendientes, de seguridad, si hay que reiniciar y cómo instalarlos |
 | `/menu` | un panel de botones que abre cada sección en el mismo mensaje |
 | `/reiniciar` | reiniciar uno de los servicios que permitas, tras confirmar |
@@ -75,7 +80,9 @@ Todos los mensajes están en inglés y en español (`LANGUAGE=en|es`).
   lectura solo se pueden lanzar sin argumentos, y `restart_service.sh` y `unban_ip.sh`, con el que ellas
   mismas comprueban. sudo las arranca con un entorno limpio y un `PATH` fijo. El usuario del servicio
   puede ejecutar esos scripts y nada más. Varias se lanzan en paralelo, así que un comando contesta en
-  un segundo o dos; la de actualizaciones es lenta y se guarda 6 horas (*Actualizar* la fuerza).
+  un segundo o dos; la de actualizaciones es lenta y se guarda 6 horas (*Actualizar* la fuerza). Cada
+  sonda tiene su propio límite de tiempo (3 minutos; 10 la de actualizaciones), así que una que se cuelga
+  no se queda corriendo como root.
 - Las sondas no se fían de lo que leen: los números de `df`, `ps` y compañía se comprueban antes de
   operar con ellos, los caracteres de control nunca llegan al JSON, las listas de `probes.conf` nunca se
   expanden como nombres de fichero y los accesos SSH solo salen de lo que registró el propio servicio SSH.
@@ -90,7 +97,9 @@ Todos los mensajes están en inglés y en español (`LANGUAGE=en|es`).
   `ProtectSystem=full`, `UMask=0077`, límites de memoria y de tareas); sus comentarios explican qué se
   queda fuera y por qué.
 - Lo último que se avisó se guarda en `/var/lib/vertiguard/state.json`, para no repetir avisos tras
-  un reinicio. Los logs van al journal: `journalctl -u vertiguard`.
+  un reinicio. También el último botón o comando atendido: ninguno se ejecuta dos veces, y un «Sí,
+  reiniciar» pulsado mientras el servidor estaba sin red no hace nada cuando vuelve. Los logs van al
+  journal: `journalctl -u vertiguard`.
 
 ---
 
@@ -123,11 +132,12 @@ pisa). Todavía no arranca nada.
    | Ajuste | Ejemplo | Para qué |
    |---|---|---|
    | `SERVICES` | `"nginx mariadb"` | unidades de systemd que tienen que estar en marcha |
-   | `URLS` | `"https://example.com"` | webs que tienen que responder 2xx/3xx |
+   | `URLS` | `"https://example.com"` | webs que tienen que responder 2xx/3xx; también se vigila el certificado que sirve cada `https://` |
+   | `CONTAINERS` | `"app db"` | contenedores de Docker que tienen que estar en marcha, y sanos si tienen health check |
    | `RESTARTABLE` | `"nginx"` | unidades que el bot puede reiniciar (vacío = sin botones de reinicio) |
    | `LE_LIVE` | `"/etc/letsencrypt/live"` | carpeta de los certificados |
    | `BACKUP_REMOTE` / `BACKUP_PREFIX` | `"b2:mis-copias"` / `"backup-"` | remoto:ruta de rclone y prefijo del fichero antes de la fecha; remoto vacío = no se comprueban copias |
-   | `JAIL` | `"sshd"` | jail de fail2ban |
+   | `JAIL` | `"sshd nginx-botsearch"` | jails de fail2ban |
 
 2. **Secretos y opciones**: edita `/etc/vertiguard/vertiguard.env`.
 
@@ -138,26 +148,40 @@ pisa). Todavía no arranca nada.
    | `COMMANDS` | `off` = el bot solo manda avisos y el parte |
    | `SERVER_NAME` | nombre que sale en los mensajes (por defecto, el hostname) |
    | `GEMINI_API_KEY`, `GEMINI_MODEL` | sin clave, solo comandos y botones |
+   | `HEARTBEAT_URL` | dirección a la que llamar cada 5 minutos, para que alguien se entere si se cae el servidor entero (mira abajo) |
    | `WEBHOOK_PORT`, `WEBHOOK_PATH`, `WEBHOOK_TOKEN` | webhook de UptimeRobot en `127.0.0.1`; puerto vacío = apagado, y sin un token de 16 caracteres o más no arranca |
    | `LANGUAGE`, `TIMEZONE` | `en`/`es`; zona horaria del parte y de las horas que se muestran |
    | `REPORT_HOUR` | hora del parte diario (0-23), u `off` |
    | `BACKUP_CHECK_HOUR`, `RESOURCE_ALERT_PCT`, `SSL_ALERT_DAYS` | hora de revisar copias y umbrales |
 
-3. **Prueba una sonda** como el usuario del servicio y arráncalo:
+3. **Compruébalo y arráncalo**:
 
    ```bash
-   sudo -u vertiguard sudo -n /opt/vertiguard/system.sh
+   sudo -u vertiguard python3 /opt/vertiguard/app/vertiguard.py --check
    sudo systemctl enable --now vertiguard
    journalctl -u vertiguard -f
    ```
 
-   El log dice qué partes están en marcha (`alerts, bot, uptimerobot`). Abre el bot en Telegram, manda
+   `--check` prueba la configuración, cada sonda, Telegram, Gemini y el puerto del webhook, y dice qué
+   falla en cada caso. No manda ningún mensaje (en el chat solo se ve «escribiendo…» un momento), así que
+   vale igual más adelante, con el servicio en marcha. El log dice qué partes están en marcha (`alerts, bot, uptimerobot`). Abre el bot en Telegram, manda
    `/menu` y escribe `/` para ver todos los comandos.
+
+### Si se cae el servidor entero (opcional)
+
+VertiGuard corre en el servidor que vigila, así que no puede avisarte de que está apagado o se ha quedado
+sin red. Tiene que hacerlo algo de fuera, y hay dos maneras:
+
+- **Un latido.** Crea una comprobación en un servicio como [healthchecks.io](https://healthchecks.io), con
+  un periodo de 5 minutos y unos cuantos más de margen, y pon su dirección en `HEARTBEAT_URL`. VertiGuard
+  la llama cada 5 minutos; si las llamadas paran, ese servicio te avisa.
+- **Un monitor de tu web**, como UptimeRobot.
 
 ### UptimeRobot (opcional)
 
 Lo más sencillo y lo más seguro es no exponer nada: añade en el propio UptimeRobot un contacto de alerta
-de tipo **Telegram** y deja `WEBHOOK_PORT` vacío. Si quieres que sus avisos lleguen a través de VertiGuard:
+de tipo **Telegram** y deja `WEBHOOK_PORT` vacío. Si quieres que sus avisos lleguen a través de VertiGuard
+(en diciembre de 2026, UptimeRobot solo ofrece webhooks en sus planes Team y Scale):
 
 1. En `vertiguard.env`, pon `WEBHOOK_PORT` (por ejemplo `5678`), una `WEBHOOK_PATH` difícil de adivinar y
    un `WEBHOOK_TOKEN` (créalo con `openssl rand -hex 32`). Sin token, el webhook no arranca y el log lo dice.
@@ -184,7 +208,9 @@ de tipo **Telegram** y deja `WEBHOOK_PORT` vacío. Si quieres que sus avisos lle
 
    ```json
    {"token": "YOUR_WEBHOOK_TOKEN", "monitorFriendlyName": "*monitorFriendlyName*", "monitorURL": "*monitorURL*",
-    "alertType": "*alertType*", "alertDetails": "*alertDetails*", "alertDateTime": "*alertDateTime*"}
+    "alertType": "*alertType*", "alertDetails": "*alertDetails*", "alertDateTime": "*alertDateTime*",
+    "alertDuration": "*alertDuration*", "sslExpiryDaysLeft": "*sslExpiryDaysLeft*",
+    "sslExpiryDate": "*sslExpiryDate*", "domainExpireDate": "*domainExpireDate*"}
    ```
 
    El token también vale como `?token=` en la URL o en una cabecera `X-Webhook-Token`, pero en el cuerpo
@@ -192,7 +218,9 @@ de tipo **Telegram** y deja `WEBHOOK_PORT` vacío. Si quieres que sus avisos lle
 
 Una petición sin el token correcto recibe un 404, igual que cualquier otra ruta o un `GET`, y no se
 envía nada. Los cuerpos de más de 64 KiB se rechazan, y a Telegram llegan como mucho 20 avisos por
-minuto: el resto se cuenta y se resume en un solo mensaje al acabar ese minuto.
+minuto: el resto se cuenta y se resume en un solo mensaje al acabar ese minuto. UptimeRobot entrega cada
+aviso una sola vez, así que si en ese momento no hay forma de llegar a Telegram, VertiGuard lo guarda y lo
+sigue intentando casi dos horas.
 
 ---
 
@@ -201,6 +229,9 @@ minuto: el resto se cuenta y se resume en un solo mensaje al acabar ese minuto.
 ```bash
 cd vertice-automations && git pull && sudo bash templates/vertiguard/install.sh   # conserva tu configuración
 ```
+
+El instalador reinicia el servicio, comprueba que sigue en pie y enumera los ajustes de la versión nueva
+que faltan en tus ficheros. Todos son opcionales.
 
 Si vienes de la primera versión en Python (dos bots): `ALERTS_BOT_TOKEN` se sigue leyendo como
 `BOT_TOKEN` y `DEVOPS_BOT_TOKEN` ya no se usa, porque los comandos viven ahora en el mismo bot que los
